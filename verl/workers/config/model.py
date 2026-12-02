@@ -191,15 +191,26 @@ class HFModelConfig(BaseConfig):
             )
         except ValueError as error:
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
+            if not isinstance(lookup_error, KeyError):
                 raise
-            from vllm.transformers_utils.config import get_config
+            try:
+                import nemo_automodel._transformers.registry  # noqa: F401
 
-            self.hf_config = get_config(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
+                self.hf_config = AutoConfig.from_pretrained(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            except Exception:
+                if lookup_error.args not in (("deepseek_v4",), ("deepseek_v41",)):
+                    raise
+                from vllm.transformers_utils.config import get_config
+
+                self.hf_config = get_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
 
         override_config_kwargs = {}
 

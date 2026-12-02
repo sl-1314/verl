@@ -64,18 +64,24 @@ def maybe_fully_shard_optimizer(model, optimizer, distributed_config):
         fully_shard_optimizer(model, optimizer)
 
 
-def build_distributed_config_from_engine_config(engine_config, world_size):
-    """Build v5 distributed config, device_mesh, and moe_mesh from engine config.
+def build_distributed_setup_from_engine_config(engine_config, world_size):
+    """Build Automodel DistributedSetup from engine config.
 
     Args:
         engine_config: AutomodelEngineConfig instance.
         world_size: Total number of processes in the job.
 
     Returns:
-        Tuple of (distributed_config, device_mesh, moe_mesh).
+        DistributedSetup instance containing mesh_context, strategy_config, and moe_parallel_config.
     """
-    from nemo_automodel.components.distributed.config import DDPConfig, FSDP2Config, MegatronFSDPConfig
-    from nemo_automodel.components.distributed.mesh_utils import create_device_mesh
+    from nemo_automodel.components.distributed.config import (
+        DDPConfig,
+        DistributedSetup,
+        FSDP2Config,
+        MegatronFSDPConfig,
+        MoEParallelizerConfig,
+    )
+    from nemo_automodel.components.distributed.mesh import ParallelismSizes
 
     strategy = engine_config.distributed_strategy
 
@@ -84,11 +90,16 @@ def build_distributed_config_from_engine_config(engine_config, world_size):
 
         from verl.utils.torch_dtypes import PrecisionType
 
+        output_dtype = (
+            None
+            if engine_config.mp_output_dtype is None
+            else PrecisionType.to_dtype(engine_config.mp_output_dtype)
+        )
         mp_policy = MixedPrecisionPolicy(
             param_dtype=PrecisionType.to_dtype(engine_config.mp_param_dtype),
             reduce_dtype=PrecisionType.to_dtype(engine_config.mp_reduce_dtype),
-            output_dtype=PrecisionType.to_dtype(engine_config.mp_output_dtype),
-            cast_forward_inputs=True,
+            output_dtype=output_dtype,
+            cast_forward_inputs=getattr(engine_config, "mp_cast_forward_inputs", True),
         )
 
         distributed_config = FSDP2Config(
@@ -111,20 +122,50 @@ def build_distributed_config_from_engine_config(engine_config, world_size):
     else:
         raise ValueError(f"Unsupported distributed_strategy: {strategy}")
 
-    device_mesh, moe_mesh = create_device_mesh(
-        distributed_config,
-        tp_size=engine_config.tp_size,
-        pp_size=engine_config.pp_size,
-        cp_size=engine_config.cp_size,
-        ep_size=engine_config.ep_size,
-        dp_replicate_size=engine_config.dp_replicate_size,
+    moe_parallel_config = None
+    if engine_config.ep_size > 1:
+        moe_kwargs = dict(engine_config.moe_config) if engine_config.moe_config else {}
+        if hasattr(distributed_config, "mp_policy"):
+            moe_kwargs.setdefault("mp_policy", distributed_config.mp_policy)
+        moe_parallel_config = MoEParallelizerConfig(**moe_kwargs)
+
+    return DistributedSetup.build(
+        strategy=distributed_config,
+        parallelism_sizes=ParallelismSizes(
+            tp_size=engine_config.tp_size,
+            pp_size=engine_config.pp_size,
+            cp_size=engine_config.cp_size,
+            ep_size=engine_config.ep_size,
+            dp_replicate_size=engine_config.dp_replicate_size,
+        ),
+        moe_parallel_config=moe_parallel_config,
+        activation_checkpointing=engine_config.activation_checkpointing,
         world_size=world_size,
     )
 
-    return distributed_config, device_mesh, moe_mesh
+
+def build_distributed_config_from_engine_config(engine_config, world_size):
+    """Build v5 distributed config, device_mesh, and moe_mesh from engine config.
+
+    Args:
+        engine_config: AutomodelEngineConfig instance.
+        world_size: Total number of processes in the job.
+
+    Returns:
+        Tuple of (distributed_config, device_mesh, moe_mesh).
+    """
+    setup = build_distributed_setup_from_engine_config(engine_config, world_size)
+    return setup.strategy_config, setup.mesh_context.device_mesh, setup.mesh_context.moe_mesh
 
 
-def build_automodel_model(model_config, engine_config, distributed_config, device_mesh, moe_mesh):
+def build_automodel_model(
+    model_config,
+    engine_config,
+    distributed_config,
+    device_mesh,
+    moe_mesh,
+    distributed_setup=None,
+):
     """Build a model using NeMoAutoModelForCausalLM.from_pretrained().
 
     Args:
@@ -133,11 +174,14 @@ def build_automodel_model(model_config, engine_config, distributed_config, devic
         distributed_config: FSDP2Config, MegatronFSDPConfig, or DDPConfig instance.
         device_mesh: Pre-created device mesh (or None for DDP).
         moe_mesh: Pre-created MoE mesh (or None).
+        distributed_setup: Optional pre-built DistributedSetup.
 
     Returns:
         A HuggingFace model with Automodel's distributed infrastructure applied.
     """
     from nemo_automodel._transformers.auto_model import NeMoAutoModelForCausalLM
+    from nemo_automodel.components.distributed.config import DistributedSetup, MoEParallelizerConfig
+    from nemo_automodel.components.distributed.mesh import MeshContext
 
     kwargs = {}
 
@@ -151,12 +195,17 @@ def build_automodel_model(model_config, engine_config, distributed_config, devic
 
         kwargs["compile_config"] = CompileConfig()
 
-    # Qwen/Llama with ep_size<=1: use HF implementation.
+    # V1: Qwen/Llama with ep_size<=1 normally use HF implementation, unless batch_invariant / aligned_mode
+    # is requested (which requires Automodel's custom aligned implementation rather than HF fallback).
     from transformers import AutoConfig
 
     _cfg = AutoConfig.from_pretrained(model_config.path, trust_remote_code=model_config.trust_remote_code)
     _arch = (getattr(_cfg, "architectures", None) or [""])[0].lower()
-    if engine_config.ep_size <= 1 and ("qwen" in _arch or "llama" in _arch):
+    is_aligned = bool(
+        getattr(engine_config, "batch_invariant", False)
+        or (engine_config.backend_config and engine_config.backend_config.get("aligned_mode", False))
+    )
+    if engine_config.ep_size <= 1 and ("qwen" in _arch or "llama" in _arch) and not is_aligned:
         kwargs["force_hf"] = True
 
     if engine_config.backend_config and not kwargs.get("force_hf", False):
@@ -165,15 +214,24 @@ def build_automodel_model(model_config, engine_config, distributed_config, devic
         backend_kwargs = dict(engine_config.backend_config)
         kwargs["backend"] = BackendConfig(**backend_kwargs)
 
-    # MoE config for MoEParallelizerConfig
-    if engine_config.ep_size > 1:
-        from nemo_automodel.components.moe.config import MoEParallelizerConfig
+    # V4: Pass moe_overrides to construct per-gate RouterReplay instances when router replay is active.
+    rr_cfg = getattr(engine_config, "router_replay", None)
+    if rr_cfg is not None and getattr(rr_cfg, "mode", "disabled") != "disabled" and not kwargs.get("force_hf", False):
+        kwargs["moe_overrides"] = {"enable_routing_replay": True}
 
-        moe_kwargs = dict(engine_config.moe_config) if engine_config.moe_config else {}
-        if hasattr(distributed_config, "mp_policy"):
-            moe_kwargs.setdefault("mp_policy", distributed_config.mp_policy)
-
-        kwargs["moe_config"] = MoEParallelizerConfig(**moe_kwargs)
+    if distributed_setup is None:
+        moe_parallel_config = None
+        if engine_config.ep_size > 1:
+            moe_kwargs = dict(engine_config.moe_config) if engine_config.moe_config else {}
+            if hasattr(distributed_config, "mp_policy"):
+                moe_kwargs.setdefault("mp_policy", distributed_config.mp_policy)
+            moe_parallel_config = MoEParallelizerConfig(**moe_kwargs)
+        distributed_setup = DistributedSetup(
+            mesh_context=MeshContext(device_mesh=device_mesh, moe_mesh=moe_mesh),
+            strategy_config=distributed_config,
+            moe_parallel_config=moe_parallel_config,
+            activation_checkpointing=engine_config.activation_checkpointing,
+        )
 
     kwargs["attn_implementation"] = engine_config.attn_implementation
 
@@ -183,10 +241,7 @@ def build_automodel_model(model_config, engine_config, distributed_config, devic
 
     model = NeMoAutoModelForCausalLM.from_pretrained(
         pretrained_model_name_or_path=model_config.path,
-        device_mesh=device_mesh,
-        moe_mesh=moe_mesh,
-        distributed_config=distributed_config,
-        activation_checkpointing=engine_config.activation_checkpointing,
+        distributed_setup=distributed_setup,
         trust_remote_code=model_config.trust_remote_code,
         **kwargs,
     )

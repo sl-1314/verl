@@ -662,7 +662,11 @@ class AutomodelEngineConfig(EngineConfig):
     Mixed precision policy (FSDP2):
         mp_param_dtype (str): Parameter dtype for FSDP2 mixed precision policy.
         mp_reduce_dtype (str): Reduce dtype for FSDP2 mixed precision policy.
-        mp_output_dtype (str): Output dtype for FSDP2 mixed precision policy.
+        mp_output_dtype (Optional[str]): Output dtype for FSDP2 mixed precision policy (``None`` keeps
+            each module's native output dtype, e.g. FP32 logits).
+        mp_cast_forward_inputs (bool): Whether FSDP2 casts forward inputs to ``mp_param_dtype``.
+        batch_invariant (bool): If true, disable BF16 autocast and compute FP32 sampler-aligned
+            log-probabilities via ``logprobs_from_logits(..., batch_invariant=True)``.
 
     Entropy computation:
         entropy_from_logits_with_chunking (bool): Whether to use chunked entropy computation.
@@ -693,7 +697,9 @@ class AutomodelEngineConfig(EngineConfig):
     # Mixed precision policy
     mp_param_dtype: str = "bf16"
     mp_reduce_dtype: str = "fp32"
-    mp_output_dtype: str = "bf16"
+    mp_output_dtype: Optional[str] = "bf16"
+    mp_cast_forward_inputs: bool = True
+    batch_invariant: bool = False
     # Entropy computation
     entropy_from_logits_with_chunking: bool = False
     entropy_from_logits_chunk_size: int = 2048

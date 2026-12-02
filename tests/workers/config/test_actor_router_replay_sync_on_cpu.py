@@ -14,8 +14,13 @@
 
 from dataclasses import fields
 
-from verl.workers.config.actor import ActorConfig, McoreActorConfig, VeOmniActorConfig
-from verl.workers.config.engine import EngineRouterReplayConfig, McoreEngineConfig, VeOmniEngineConfig
+from verl.workers.config.actor import ActorConfig, AutomodelActorConfig, McoreActorConfig, VeOmniActorConfig
+from verl.workers.config.engine import (
+    AutomodelEngineConfig,
+    EngineRouterReplayConfig,
+    McoreEngineConfig,
+    VeOmniEngineConfig,
+)
 from verl.workers.config.optimizer import OptimizerConfig
 
 
@@ -44,3 +49,15 @@ def test_veomni_router_replay_lives_on_engine():
     )
     assert not hasattr(cfg, "router_replay")
     assert cfg.veomni.router_replay.mode == "R2"
+
+
+def test_automodel_router_replay_lives_on_engine():
+    cfg = AutomodelActorConfig(
+        rollout_n=1,
+        ppo_micro_batch_size_per_gpu=1,
+        use_remove_padding=True,
+        automodel=AutomodelEngineConfig(router_replay=EngineRouterReplayConfig(mode="R3")),
+        optim=OptimizerConfig(lr=1e-6),
+    )
+    assert not hasattr(cfg, "router_replay")
+    assert cfg.automodel.router_replay.mode == "R3"
