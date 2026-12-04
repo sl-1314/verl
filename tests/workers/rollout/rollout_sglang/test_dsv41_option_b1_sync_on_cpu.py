@@ -161,3 +161,52 @@ def test_async_http_server_adapter_weight_update_session_methods():
             },
         ),
     ]
+
+
+def test_automodel_build_checkpointer_uses_torch_save_by_default():
+    from types import SimpleNamespace
+
+    from nemo_automodel.components.checkpoint._backports.filesystem import SerializationFormat
+    from nemo_automodel.components.checkpoint.config import SaveConsolidatedMode
+    from verl.trainer.config import CheckpointConfig
+    from verl.workers.engine.automodel.transformer_impl import AutomodelEngine
+
+    dummy = AutomodelEngine.__new__(AutomodelEngine)
+    dummy.model_config = SimpleNamespace(path="/tmp/fake-model")
+    dummy.checkpoint_config = CheckpointConfig(save_contents=["model", "optimizer", "extra"])
+    dummy.module = SimpleNamespace()
+    dummy.device_mesh = SimpleNamespace(mesh_dim_names=("dp",), get_local_rank=lambda *a, **k: 0)
+    dummy.moe_mesh = None
+
+    # Mock rank/checkpointer mesh helpers via monkeypatching in local scope
+    import verl.workers.engine.automodel.transformer_impl as ti
+
+    orig_dp, orig_tp, orig_pp = ti.get_dp_rank, ti.get_tp_rank, ti.get_pp_rank
+    orig_cp = ti.Checkpointer
+    captured = {}
+
+    class FakeCheckpointer:
+        def __init__(self, config, **kwargs):
+            captured["config"] = config
+            captured["kwargs"] = kwargs
+
+    try:
+        ti.get_dp_rank = lambda *a, **k: 0
+        ti.get_tp_rank = lambda *a, **k: 0
+        ti.get_pp_rank = lambda *a, **k: 0
+        ti.Checkpointer = FakeCheckpointer
+
+        dummy._build_checkpointer()
+        cfg = captured["config"]
+        assert cfg.model_save_format == SerializationFormat.TORCH_SAVE
+        assert cfg.save_consolidated == SaveConsolidatedMode.FALSE
+        assert cfg.is_peft is False
+
+        dummy.checkpoint_config = CheckpointConfig(save_contents=["model", "optimizer", "extra", "hf_model"])
+        dummy._build_checkpointer()
+        cfg_hf = captured["config"]
+        assert cfg_hf.model_save_format == SerializationFormat.SAFETENSORS
+        assert cfg_hf.save_consolidated == SaveConsolidatedMode.EVERY
+    finally:
+        ti.get_dp_rank, ti.get_tp_rank, ti.get_pp_rank = orig_dp, orig_tp, orig_pp
+        ti.Checkpointer = orig_cp

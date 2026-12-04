@@ -23,6 +23,7 @@ import inspect
 import logging
 import os
 import re
+import shutil
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
@@ -30,6 +31,11 @@ import torch
 import torch.distributed
 from huggingface_hub.constants import HF_HUB_CACHE
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
+from nemo_automodel.components.checkpoint.utils import (
+    clear_checkpoint_incomplete,
+    is_checkpoint_incomplete,
+    mark_checkpoint_incomplete,
+)
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.components.training.utils import (
     prepare_for_final_backward,
@@ -42,6 +48,7 @@ from torch.distributed.tensor import DTensor
 import verl.utils.torch_functional as verl_F
 from verl.trainer.config import CheckpointConfig
 from verl.utils import tensordict_utils as tu
+from verl.utils.checkpoint.checkpoint_manager import BaseCheckpointManager
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.debug import log_gpu_memory_usage
 from verl.utils.device import get_device_id, get_device_name
@@ -91,6 +98,7 @@ class AutomodelEngine(BaseEngine):
         self.mode = None
         self.rank = torch.distributed.get_rank()
         self._rollout_weight_quantizer = None
+        self._saved_ckpt_paths: list[str] = []
 
         # Apply compatibility patches early in the process
         from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
@@ -480,14 +488,20 @@ class AutomodelEngine(BaseEngine):
             raise ValueError(f"Invalid device type: {device}")
 
     def _build_checkpointer(self):
+        save_contents = set(getattr(self.checkpoint_config, "save_contents", None) or ["model", "optimizer", "extra"])
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        is_peft = bool(hasattr(unwrapped, "peft_config")) or bool(
+            getattr(self.checkpoint_config, "save_lora_only", False)
+        )
+        wants_hf_model = "hf_model" in save_contents
         ckpt_config = CheckpointingConfig(
             enabled=True,
             checkpoint_dir="checkpoints/",
-            model_save_format="safetensors",
+            model_save_format="safetensors" if (wants_hf_model or is_peft) else "torch_save",
             model_cache_dir=HF_HUB_CACHE,
             model_repo_id=self.model_config.path,
-            save_consolidated=True,
-            is_peft=False,
+            save_consolidated=wants_hf_model,
+            is_peft=is_peft,
         )
         self.checkpointer = Checkpointer(
             config=ckpt_config,
@@ -505,38 +519,75 @@ class AutomodelEngine(BaseEngine):
         max_ckpt_to_keep: Optional[int] = None,
         **kwargs,
     ) -> None:
-        """Save model, optimizer, and LR scheduler using Automodel's Checkpointer."""
+        """Save model, optimizer, LR scheduler, and per-rank RNG using Automodel's Checkpointer."""
+        save_contents = set(getattr(self.checkpoint_config, "save_contents", None) or ["model", "optimizer", "extra"])
+        os.makedirs(local_path, exist_ok=True)
+        if self.rank == 0:
+            mark_checkpoint_incomplete(local_path)
+        torch.distributed.barrier()
+
         origin_module_device = next(self.module.parameters()).device.type
         if self._is_offload_param or origin_module_device == "cpu":
             load_automodel_model_to_gpu(self.module)
+        if "optimizer" in save_contents and self._is_offload_optimizer and self.optimizer is not None:
+            load_automodel_optimizer(self.optimizer, get_device_id())
 
-        # Save model weights
-        self.checkpointer.save_model(self.module, local_path)
+        # Save model weights (DCP torch_save by default, or safetensors/consolidated if hf_model/PEFT requested)
+        if "model" in save_contents or "hf_model" in save_contents:
+            self.checkpointer.save_model(self.module, local_path)
 
         # Save optimizer and LR scheduler state
-        if self.optimizer is not None:
+        if "optimizer" in save_contents and self.optimizer is not None:
             scheduler_list = [self.lr_scheduler] if self.lr_scheduler is not None else None
             self.checkpointer.save_optimizer(self.optimizer, self.module, local_path, scheduler=scheduler_list)
 
+        # Save per-rank 4-stream RNG state
+        if "extra" in save_contents:
+            rng_state = BaseCheckpointManager.get_rng_state()
+            torch.save(rng_state, os.path.join(local_path, f"rng_rank_{self.rank}.pt"))
+
         torch.distributed.barrier()
+        if self.rank == 0:
+            clear_checkpoint_incomplete(local_path)
+            self._saved_ckpt_paths.append(local_path)
+            if max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0:
+                while len(self._saved_ckpt_paths) > max_ckpt_to_keep:
+                    obsolete = self._saved_ckpt_paths.pop(0)
+                    if os.path.abspath(obsolete) != os.path.abspath(local_path):
+                        shutil.rmtree(obsolete, ignore_errors=True)
+        torch.distributed.barrier()
+
         if self._is_offload_param:
             offload_automodel_model_to_cpu(self.module)
+        if self._is_offload_optimizer and self.optimizer is not None:
+            offload_automodel_optimizer(self.optimizer)
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
-        """Load model, optimizer, and LR scheduler using Automodel's Checkpointer."""
+        """Load model, optimizer, LR scheduler, and per-rank RNG using Automodel's Checkpointer."""
+        if is_checkpoint_incomplete(local_path):
+            raise RuntimeError(f"Refusing to load incomplete Automodel checkpoint at {local_path}")
+        load_contents = set(getattr(self.checkpoint_config, "load_contents", None) or ["model", "optimizer", "extra"])
+
         if self._is_offload_param:
             load_automodel_model_to_gpu(self.module)
 
-        model_path = os.path.join(local_path, "model")
-        if not os.path.isdir(model_path):
-            model_path = local_path
-        self.checkpointer.load_model(self.module, model_path)
+        if "model" in load_contents or "hf_model" in load_contents:
+            model_path = os.path.join(local_path, "model")
+            if not os.path.isdir(model_path):
+                model_path = local_path
+            self.checkpointer.load_model(self.module, model_path)
 
-        if self.optimizer is not None:
+        if "optimizer" in load_contents and self.optimizer is not None:
             scheduler_list = [self.lr_scheduler] if self.lr_scheduler is not None else None
             self.checkpointer.load_optimizer(self.optimizer, self.module, local_path, scheduler=scheduler_list)
+
+        if "extra" in load_contents:
+            rng_path = os.path.join(local_path, f"rng_rank_{self.rank}.pt")
+            if os.path.exists(rng_path):
+                rng_state = torch.load(rng_path, weights_only=False)
+                BaseCheckpointManager.load_rng_state(rng_state)
 
         torch.distributed.barrier()
         if self._is_offload_param:
