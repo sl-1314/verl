@@ -642,6 +642,18 @@ class NVFP4PerTokenWeightQuantizer(CompressedTensorsWeightQuantizer):
             raise RuntimeError(f"Per-token NVFP4 export is missing gate_proj/up_proj halves for {unpaired[:4]}")
 
 
+_DSV4_DENSE_FP8_RE = re.compile(
+    r"^(?:model\.)?layers\.\d+\.(?:(?:self_attn|attn)\.(?:wq_a|wq_b|wkv|wo_b|indexer\.wq_b)"
+    r"|(?:ffn|mlp)\.shared_experts\.(?:w[123]|gate_proj|up_proj|down_proj)|engram\.wkv)\.weight$"
+)
+_DSV4_MOE_FP8_RE = re.compile(
+    r"^(?:model\.)?layers\.\d+\.(?:ffn|mlp)\.experts\.\d+\.(?:w[123]|gate_proj|up_proj|down_proj)\.weight$"
+)
+_DSV4_BF16_CAST_RE = re.compile(
+    r"^(?:head\.weight|lm_head\.weight|(?:model\.)?layers\.\d+\.(?:self_attn|attn)\.compressor\.(?:wkv|wgate)\.weight)$"
+)
+
+
 class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     """Export trainer weights in vLLM's native blockwise ``Fp8Config`` layout.
 
@@ -650,13 +662,27 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
     compressed-tensors' ``weight_scale``.  The quantization calculation is
     shared with the compressed-tensors FP8_BLOCK exporter.
 
-    DeepSeek-V4 uses this dispatcher entry too, but the quantizer passes through
-    its private mixed FP8/FP4 layout already exported by Megatron-Bridge.
+    DeepSeek-V4 uses this dispatcher entry too: Megatron-Bridge passes through
+    its private mixed FP8/FP4 layout, while AutoModel + SGLang (Option B1)
+    quantizes BF16 master weights to ``[32, 32]`` dense FP8 and ``[128, 128]``
+    routed-MoE FP8 with UE8M0 FP32 scales (keeping ``wo_a`` in BF16).
     """
 
-    def __init__(self, fp8_config: Mapping[str, Any], *, model_types: Iterable[Optional[str]] = ()):
+    def __init__(
+        self,
+        fp8_config: Mapping[str, Any],
+        *,
+        model_types: Iterable[Optional[str]] = (),
+        sglang_dsv4_option_b1: bool = False,
+    ):
         quant_method = str(fp8_config.get("quant_method", "")).lower()
         self.passthrough = bool(_DEEPSEEK_V4_MODEL_TYPES & set(model_types))
+        self.sglang_dsv4_option_b1 = sglang_dsv4_option_b1 and self.passthrough
+        if self.sglang_dsv4_option_b1:
+            block = fp8_config.get("weight_block_size") or [32, 32]
+            self.dense_block_size = (int(block[0]), int(block[1]))
+            self.moe_block_size = [128, 128]
+            return
         if self.passthrough:
             return
         activation_scheme = fp8_config.get("activation_scheme")
@@ -695,6 +721,32 @@ class Fp8ConfigWeightQuantizer(CompressedTensorsWeightQuantizer):
         return "weight_scale_inv" if key == "weight_scale" else key
 
     def __call__(self, weights: Iterable[tuple[str, torch.Tensor]]) -> Iterator[tuple[str, torch.Tensor]]:
+        if self.sglang_dsv4_option_b1:
+            from sglang.srt.layers.quantization.fp8_utils import per_block_cast_to_fp8, quant_weight_ue8m0
+
+            for name, tensor in weights:
+                if tensor.dtype in (torch.float8_e4m3fn, torch.int8, torch.float8_e8m0fnu):
+                    yield name, tensor
+                    continue
+                if _DSV4_DENSE_FP8_RE.match(name):
+                    w_q, w_s = per_block_cast_to_fp8(
+                        tensor.to(torch.bfloat16).contiguous(),
+                        self.dense_block_size,
+                    )
+                    yield name, w_q
+                    yield name.removesuffix(".weight") + ".weight_scale_inv", w_s.float()
+                elif _DSV4_MOE_FP8_RE.match(name):
+                    w_q, w_s = quant_weight_ue8m0(
+                        tensor.to(torch.bfloat16).contiguous(),
+                        self.moe_block_size,
+                    )
+                    yield name, w_q
+                    yield name.removesuffix(".weight") + ".weight_scale_inv", w_s.float()
+                elif _DSV4_BF16_CAST_RE.match(name) and tensor.dtype != torch.bfloat16:
+                    yield name, tensor.to(torch.bfloat16)
+                else:
+                    yield name, tensor
+            return
         if self.passthrough:
             # Megatron-Bridge already exported DeepSeek-V4's private FP8/FP4
             # layout. vLLM allocated the expert bytes as uint8, so only
@@ -817,7 +869,14 @@ def dispatch_rollout_weight_quantizer(
             quantizer = CompressedTensorsWeightQuantizer(quantization_config)
     elif "fp8" in quant_method:
         qat_modes = {"fp8"}
-        quantizer = Fp8ConfigWeightQuantizer(quantization_config, model_types=model_types)
+        sglang_dsv4_option_b1 = getattr(rollout_config, "name", None) == "sglang" and bool(
+            model_types & _DEEPSEEK_V4_MODEL_TYPES
+        )
+        quantizer = Fp8ConfigWeightQuantizer(
+            quantization_config,
+            model_types=model_types,
+            sglang_dsv4_option_b1=sglang_dsv4_option_b1,
+        )
     else:
         raise NotImplementedError(
             f"Trainer-side rollout weight export does not support native quant_method={quant_method!r}"

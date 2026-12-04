@@ -155,7 +155,11 @@ def set_default_sglang_quantization_backends(
     """Default supported FP8/MXFP8/MXFP4 backends to DeepGEMM."""
     if quantization_config is None or _is_nvfp4_quantization(quantization_config):
         return
+    has_fp4_experts = quantization_config.get("expert_dtype") == "fp4"
     for option in ("fp8_gemm_runner_backend", "moe_runner_backend"):
+        if option == "moe_runner_backend" and has_fp4_experts:
+            # SGLANG_DSV4_FP4_DEQUANT=1 requires moe_runner_backend="auto" in SGLang.
+            continue
         engine_kwargs.setdefault(option, "deep_gemm")
 
 

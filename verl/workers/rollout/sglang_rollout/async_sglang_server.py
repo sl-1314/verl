@@ -199,6 +199,7 @@ class SGLangHttpServer:
         # used for http server
         self._server_address = ray.util.get_node_ip_address().strip("[]")
         self._server_port = None
+        self._admin_api_key = None
 
         # used for controlling sglang server profiler
         profiler_config = self.config.profiler
@@ -246,6 +247,10 @@ class SGLangHttpServer:
         """Get http server address and port."""
         assert self._server_port is not None, "http server is not launched, port is None"
         return self._server_address, self._server_port
+
+    def get_admin_api_key(self):
+        """Get admin bearer key for SGLang admin endpoints."""
+        return self._admin_api_key
 
     async def set_pd_peer(self, decode_peers: list, bootstrap_host: str):
         assert isinstance(decode_peers, list) and decode_peers
@@ -296,7 +301,16 @@ class SGLangHttpServer:
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
-        if attention_backend is None:
+        model_type = getattr(self.model_config.hf_config, "model_type", None) or getattr(
+            getattr(self.model_config.hf_config, "text_config", None), "model_type", None
+        )
+        if model_type == "deepseek_v41":
+            os.environ.setdefault("SGLANG_DSV4_FP4_DEQUANT", "1")
+            os.environ.setdefault("SGLANG_DSV4_USE_BF16_KV_QUANT_SOURCE", "1")
+            os.environ.setdefault("SGLANG_OPT_HOPPER_BLOCK_FP8_BF16", "0")
+            os.environ.setdefault("SGLANG_JIT_DEEPGEMM_PRECOMPILE", "0")
+
+        if attention_backend is None and model_type not in ("deepseek_v4", "deepseek_v41"):
             if torch.version.hip is not None:
                 attention_backend = "aiter"
             elif version.parse(sglang.__version__) >= version.parse("0.5.12"):
@@ -325,10 +339,17 @@ class SGLangHttpServer:
             logger.info(f"Rollout quantization_config: {quantization_config}")
 
         set_default_sglang_quantization_backends(quantization_config, engine_kwargs)
+        admin_api_key = (
+            engine_kwargs.get("admin_api_key")
+            or os.environ.get("SGLANG_ADMIN_API_KEY")
+            or secrets.token_urlsafe(24)
+        )
+        self._admin_api_key = admin_api_key
         infer_tp = self.config.tensor_model_parallel_size * self.config.data_parallel_size
         args = {
             "model_path": self.model_config.local_path,
             "dtype": self.config.dtype,
+            "admin_api_key": admin_api_key,
             "mem_fraction_static": self.config.gpu_memory_utilization,
             "disable_cuda_graph": self.config.enforce_eager,
             "enable_memory_saver": True,

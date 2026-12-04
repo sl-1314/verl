@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import inspect
+import os
 from functools import partial, wraps
 from types import FunctionType
 from typing import Callable
+
+import torch
 
 from verl.protocol import DataProtoFuture
 from verl.utils.py_functional import DynamicEnum
@@ -522,6 +525,14 @@ def register(
         func = tqbridge(dispatch_mode=dispatch_mode)(func)
 
         def _prepare_call(args, kwargs):
+            # Ray async actors dispatch sync @register methods on worker threads, where
+            # thread-local CUDA device selection resets to 0 under NOSET_CUDA_VISIBLE_DEVICES.
+            local_rank = os.environ.get("LOCAL_RANK")
+            if local_rank is not None:
+                from verl.utils.device import get_torch_device, is_torch_npu_available
+
+                if torch.cuda.is_available() or is_torch_npu_available():
+                    get_torch_device().set_device(int(local_rank))
             if materialize_futures:
                 args, kwargs = _materialize_futures(*args, **kwargs)
             _assert_no_worker_hooks_when_transfer_queue_enabled(

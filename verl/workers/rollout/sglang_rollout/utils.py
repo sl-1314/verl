@@ -25,13 +25,16 @@ from verl.workers.rollout.utils import ensure_async_iterator
 
 SGLANG_LORA_NAME = "verl_actor_lora_name"
 
-_DEEPSEEK_V4_FUSION_MEMBERS = (
+_DEEPSEEK_V4_WQA_WKV_MEMBERS = (
     ("wq_a.weight", "wkv.weight"),
     ("wq_a.scale", "wkv.scale"),
     ("wq_a.weight_scale_inv", "wkv.weight_scale_inv"),
+)
+_DEEPSEEK_V4_COMPRESSOR_MEMBERS = (
     ("compressor.wkv.weight", "compressor.wgate.weight"),
     ("indexer.compressor.wkv.weight", "indexer.compressor.wgate.weight"),
 )
+_DEEPSEEK_V4_FUSION_MEMBERS = _DEEPSEEK_V4_WQA_WKV_MEMBERS + _DEEPSEEK_V4_COMPRESSOR_MEMBERS
 DEEPSEEK_V4_FUSION_GROUPS = tuple(
     tuple(f".{attention}.{member}" for member in members)
     for attention in ("self_attn", "attn")
@@ -39,16 +42,51 @@ DEEPSEEK_V4_FUSION_GROUPS = tuple(
 )
 
 
+def build_deepseek_v4_fusion_groups(hf_config: Any = None) -> tuple[tuple[str, ...], ...]:
+    """Return SGLang bucket-fusion groups for DeepSeek-V4/V4.1.
+
+    ``wq_a`` and ``wkv`` fuse across every decoder layer. Compressor ``wkv`` and
+    ``wgate`` only pair on layers whose ``compress_ratio > 1`` (``ratio == 1``
+    layers have ``wkv`` alone with no ``wgate``).
+    """
+    text_cfg = getattr(hf_config, "text_config", hf_config) if hf_config is not None else None
+    compress_ratios = getattr(text_cfg, "compress_ratios", None) if text_cfg is not None else None
+    if compress_ratios is None:
+        return DEEPSEEK_V4_FUSION_GROUPS
+
+    groups = [
+        tuple(f".{attention}.{member}" for member in members)
+        for attention in ("self_attn", "attn")
+        for members in _DEEPSEEK_V4_WQA_WKV_MEMBERS
+    ]
+    for layer_idx, ratio in enumerate(compress_ratios):
+        if int(ratio) > 1:
+            for attention in ("self_attn", "attn"):
+                for members in _DEEPSEEK_V4_COMPRESSOR_MEMBERS:
+                    groups.append(tuple(f"layers.{layer_idx}.{attention}.{member}" for member in members))
+    return tuple(groups)
+
+
+def _matches_fusion_suffix(name: str, suffix: str) -> bool:
+    if suffix.startswith("layers."):
+        return name == suffix or name.endswith(f".{suffix}")
+    return name.endswith(suffix)
+
+
 def _fusion_key(name: str, groups: tuple[tuple[str, ...], ...]):
     matches = [
-        (index, suffix, len(group)) for index, group in enumerate(groups) for suffix in group if name.endswith(suffix)
+        (index, suffix, len(group))
+        for index, group in enumerate(groups)
+        for suffix in group
+        if _matches_fusion_suffix(name, suffix)
     ]
     if len(matches) > 1:
         raise ValueError(f"{name!r} matches multiple fusion groups: {matches}")
     if not matches:
         return None
     index, suffix, size = matches[0]
-    return name[: -len(suffix)], index, size
+    prefix = "" if name == suffix else name[: -len(suffix)].rstrip(".")
+    return prefix, index, size
 
 
 def normalize_peft_config_for_sglang(peft_config: dict) -> dict:

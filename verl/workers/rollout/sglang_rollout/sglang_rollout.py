@@ -28,9 +28,13 @@ from sglang.srt.utils import (
     MultiprocessingSerializer,
     assert_pkg_version,
     is_cuda,
-    set_prometheus_multiproc_dir,
     set_ulimit,
 )
+
+try:
+    from sglang.srt.utils import set_prometheus_multiproc_dir
+except ImportError:
+    from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
 from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
@@ -49,6 +53,7 @@ from verl.workers.rollout.sglang_rollout.http_server_engine import AsyncHttpServ
 from verl.workers.rollout.sglang_rollout.utils import (
     DEEPSEEK_V4_FUSION_GROUPS,
     SGLANG_LORA_NAME,
+    build_deepseek_v4_fusion_groups,
     get_named_tensor_buckets,
     lora_served_as_adapter,
     normalize_peft_config_for_sglang,
@@ -246,6 +251,7 @@ class ServerAdapter(BaseRollout):
 
         self.server_actor = ray.get_actor(actor_name)
         server_address, server_port = await self.server_actor.get_server_address.remote()
+        admin_api_key = await self.server_actor.get_admin_api_key.remote()
         host = f"[{server_address}]" if is_valid_ipv6_address(server_address) else server_address
         logger.info(
             f"ServerAdapter {self._pd_role or 'colocated'}: "
@@ -259,6 +265,7 @@ class ServerAdapter(BaseRollout):
             port=server_port,
             launch_server=False,
             trust_remote_code=self.model_config.trust_remote_code,
+            admin_api_key=admin_api_key,
             **timeout_kwargs,
         )
 
@@ -363,32 +370,50 @@ class ServerAdapter(BaseRollout):
                 await self._engine.load_lora_adapter_from_tensor(req)
         else:
             update_weights_bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
+            model_type = getattr(self.model_config.hf_config, "model_type", None) or getattr(
+                getattr(self.model_config.hf_config, "text_config", None), "model_type", None
+            )
             fusion_groups = (
-                DEEPSEEK_V4_FUSION_GROUPS
-                if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
+                build_deepseek_v4_fusion_groups(self.model_config.hf_config)
+                if model_type in ("deepseek_v4", "deepseek_v41")
                 else ()
             )
-            async for params_batch in get_named_tensor_buckets(
-                weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
-            ):
-                load_format = None
+            session_leader = self._engine is not None and self._is_server_tp_leader()
+            if session_leader:
+                resp = await self._engine.begin_weight_update()
+                if resp and resp.get("success") is False:
+                    raise RuntimeError(f"begin_weight_update failed: {resp}")
+            try:
+                async for params_batch in get_named_tensor_buckets(
+                    weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
+                ):
+                    load_format = None
+                    if use_quantized_refit:
+                        load_format = LOADER_FQN
+                    resp = await sgl_update_weights(
+                        engine=self._engine,
+                        params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
+                        device_mesh_key="infer_tp",
+                        device_mesh=self.device_mesh,
+                        load_format=load_format,
+                    )
+                    if resp and resp.get("success") is False:
+                        raise RuntimeError(f"update_weights_from_tensor failed: {resp}")
                 if use_quantized_refit:
-                    load_format = LOADER_FQN
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=load_format,
-                )
-            if use_quantized_refit:
-                await sgl_update_weights(
-                    engine=self._engine,
-                    params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
-                    device_mesh_key="infer_tp",
-                    device_mesh=self.device_mesh,
-                    load_format=LOADER_FQN,
-                )
+                    resp = await sgl_update_weights(
+                        engine=self._engine,
+                        params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
+                        device_mesh_key="infer_tp",
+                        device_mesh=self.device_mesh,
+                        load_format=LOADER_FQN,
+                    )
+                    if resp and resp.get("success") is False:
+                        raise RuntimeError(f"finalize update_weights_from_tensor failed: {resp}")
+            finally:
+                if session_leader:
+                    end_resp = await self._engine.end_weight_update()
+                    if end_resp and end_resp.get("success") is False:
+                        raise RuntimeError(f"end_weight_update failed: {end_resp}")
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()

@@ -22,6 +22,7 @@ infrastructure while using verl's training loop, data pipeline, and loss functio
 import inspect
 import logging
 import os
+import re
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
@@ -89,6 +90,7 @@ class AutomodelEngine(BaseEngine):
 
         self.mode = None
         self.rank = torch.distributed.get_rank()
+        self._rollout_weight_quantizer = None
 
         # Apply compatibility patches early in the process
         from nemo_automodel._transformers.utils import apply_cache_compatibility_patches
@@ -543,6 +545,14 @@ class AutomodelEngine(BaseEngine):
         if self._is_offload_optimizer and self.optimizer is not None:
             offload_automodel_optimizer(self.optimizer)
 
+    def set_rollout_weight_quantizer(self, quantizer) -> None:
+        self._rollout_weight_quantizer = quantizer
+
+    def _quantize_for_rollout(self, per_tensor_param):
+        if self._rollout_weight_quantizer is None:
+            return per_tensor_param
+        return self._rollout_weight_quantizer(per_tensor_param)
+
     def get_per_tensor_param(self, **kwargs):
         load_automodel_model_to_gpu(self.module)
 
@@ -553,6 +563,118 @@ class AutomodelEngine(BaseEngine):
             peft_config = raw_peft.get("default", None) if isinstance(raw_peft, dict) else raw_peft
 
         params = self.module.state_dict()
+        adapter = getattr(unwrapped, "state_dict_adapter", None)
+
+        if adapter is not None and peft_config is None:
+            frozen_names = {
+                pname.replace("_checkpoint_wrapped_module.", "")
+                for pname, p in self.module.named_parameters()
+                if not p.requires_grad
+            }
+
+            def param_generator():
+                try:
+                    for name, param in params.items():
+                        clean_name = name.replace("_checkpoint_wrapped_module.", "")
+                        if clean_name in frozen_names:
+                            continue
+                        if (
+                            isinstance(param, DTensor)
+                            and "ep" in param.device_mesh.mesh_dim_names
+                            and clean_name.endswith((".gate_and_up_projs", ".down_projs"))
+                            and hasattr(adapter, "moe_config")
+                        ):
+                            from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
+                            from torch.distributed.tensor import Replicate, Shard
+
+                            mesh = param.device_mesh
+                            ep_dim = mesh.mesh_dim_names.index("ep")
+                            if any(
+                                i != ep_dim and isinstance(pl, Shard) and mesh.size(i) > 1
+                                for i, pl in enumerate(param.placements)
+                            ):
+                                target_placements = [
+                                    Shard(0) if i == ep_dim else Replicate()
+                                    for i in range(len(param.placements))
+                                ]
+                                param = param.redistribute(mesh, target_placements)
+
+                            n_experts = adapter.moe_config.n_routed_experts
+                            local_tensor, _, _ = get_expert_slice_for_rank(param, n_experts)
+                            ep_group = mesh.get_group("ep")
+                            ep_rank = mesh.get_local_rank("ep")
+                            ep_size = mesh["ep"].size()
+                            experts_per_rank = n_experts // ep_size
+                            remainder = n_experts % ep_size
+                            layer_num = re.search(r"layers\.(\d+)", clean_name).group(1)
+                            hf_prefix = getattr(adapter, "_hf_prefix", "model.")
+                            expert_seg = getattr(adapter, "_expert_path_segment", "ffn.experts")
+                            inter_dim = adapter.moe_config.moe_inter_dim
+                            is_gate_up = clean_name.endswith(".gate_and_up_projs")
+                            is_gated = getattr(adapter, "_is_gated_moe", True)
+
+                            for src_ep_rank in range(ep_size):
+                                if src_ep_rank < remainder:
+                                    n_src = experts_per_rank + 1
+                                    s_exp = src_ep_rank * n_src
+                                else:
+                                    n_src = experts_per_rank
+                                    s_exp = remainder * (experts_per_rank + 1) + (src_ep_rank - remainder) * experts_per_rank
+                                if n_src == 0:
+                                    continue
+                                buf = (
+                                    local_tensor.contiguous()
+                                    if src_ep_rank == ep_rank
+                                    else torch.empty(
+                                        (n_src, *local_tensor.shape[1:]),
+                                        dtype=local_tensor.dtype,
+                                        device=local_tensor.device,
+                                    )
+                                )
+                                torch.distributed.broadcast(buf, group_src=src_ep_rank, group=ep_group)
+                                for i in range(n_src):
+                                    eid = s_exp + i
+                                    w = buf[i]
+                                    if is_gate_up:
+                                        if is_gated:
+                                            w_gate = w[:, :inter_dim].transpose(0, 1).contiguous()
+                                            w_up = w[:, inter_dim:].transpose(0, 1).contiguous()
+                                            yield from adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.gate_proj.weight",
+                                                w_gate,
+                                                quantization=False,
+                                            )
+                                            yield from adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.up_proj.weight",
+                                                w_up,
+                                                quantization=False,
+                                            )
+                                        else:
+                                            w_up = w.transpose(0, 1).contiguous()
+                                            yield from adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.up_proj.weight",
+                                                w_up,
+                                                quantization=False,
+                                            )
+                                    else:
+                                        w_down = w.transpose(0, 1).contiguous()
+                                        yield from adapter.convert_single_tensor_to_hf(
+                                            f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.down_proj.weight",
+                                            w_down,
+                                            quantization=False,
+                                        )
+                                del buf
+                        else:
+                            unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
+                            yield from adapter.convert_single_tensor_to_hf(
+                                clean_name, unsharded_tensor, quantization=False
+                            )
+                finally:
+                    if self._is_offload_param:
+                        offload_automodel_model_to_cpu(self.module)
+
+            return self._quantize_for_rollout(param_generator()), peft_config
+
         params = convert_weight_keys(params, unwrapped)
 
         def param_generator():
@@ -564,7 +686,7 @@ class AutomodelEngine(BaseEngine):
                 if self._is_offload_param:
                     offload_automodel_model_to_cpu(self.module)
 
-        return param_generator(), peft_config
+        return self._quantize_for_rollout(param_generator()), peft_config
 
 
 class AutomodelEvalModeCtx(BaseEngineCtx):
