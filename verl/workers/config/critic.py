@@ -21,6 +21,7 @@ from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 
 from .engine import (
+    AutomodelEngineConfig,
     CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
@@ -37,6 +38,7 @@ __all__ = [
     "TorchTitanCriticConfig",
     "FSDPCriticModelCfg",
     "VeOmniCriticConfig",
+    "AutomodelCriticConfig",
 ]
 
 
@@ -308,3 +310,21 @@ class VeOmniCriticConfig(CriticConfig):
                         f"critic.ppo_micro_batch_size ({self.ppo_micro_batch_size}) * "
                         f"veomni.ulysses_parallel_size ({sp_size}) must be >= n_gpus ({n_gpus})"
                     )
+
+
+@dataclass
+class AutomodelCriticConfig(CriticConfig):
+    """Configuration for Automodel-based critic model training.
+
+    Args:
+        strategy (str): Training strategy set to 'automodel' for Automodel parallelism.
+        automodel (AutomodelEngineConfig): Configuration for Automodel engine settings.
+    """
+
+    strategy: str = "automodel"
+    automodel: AutomodelEngineConfig = field(default_factory=AutomodelEngineConfig)
+
+    def __post_init__(self):
+        """Set engine to Automodel config."""
+        super().__post_init__()
+        self.engine = self.automodel

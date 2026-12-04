@@ -31,9 +31,13 @@ def _set_envs_and_config(server_args) -> None:
     from sglang.srt.utils import (
         assert_pkg_version,
         is_cuda,
-        set_prometheus_multiproc_dir,
         set_ulimit,
     )
+
+    try:
+        from sglang.srt.utils import set_prometheus_multiproc_dir
+    except ImportError:
+        from sglang.srt.entrypoints.server_utils import set_prometheus_multiproc_dir
 
     # Set global environments
     os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"

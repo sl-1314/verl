@@ -19,8 +19,12 @@ LR scheduling, gradient clipping, and checkpointing to Automodel's
 infrastructure while using verl's training loop, data pipeline, and loss function.
 """
 
+import inspect
 import logging
+import math
 import os
+import re
+import shutil
 from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
@@ -28,6 +32,11 @@ import torch
 import torch.distributed
 from huggingface_hub.constants import HF_HUB_CACHE
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer, CheckpointingConfig
+from nemo_automodel.components.checkpoint.utils import (
+    clear_checkpoint_incomplete,
+    is_checkpoint_incomplete,
+    mark_checkpoint_incomplete,
+)
 from nemo_automodel.components.optim.scheduler import OptimizerParamScheduler
 from nemo_automodel.components.training.utils import (
     prepare_for_final_backward,
@@ -46,12 +55,14 @@ from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
 from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, CheckpointConfig, HFModelConfig
+from verl.workers.engine.checkpoint_manager import BaseCheckpointManager
+from verl.workers.rollout.vllm.utils.engram import is_engram_table_param
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
 from .utils import (
     build_automodel_model,
-    build_distributed_config_from_engine_config,
+    build_distributed_setup_from_engine_config,
     get_dp_group_size,
     get_dp_rank,
     get_pp_rank,
@@ -96,9 +107,11 @@ class AutomodelEngine(BaseEngine):
         apply_te_patches()
 
         world_size = torch.distributed.get_world_size()
-        self.distributed_config, self.device_mesh, self.moe_mesh = build_distributed_config_from_engine_config(
-            self.engine_config, world_size
-        )
+        self.distributed_setup = build_distributed_setup_from_engine_config(self.engine_config, world_size)
+        self.distributed_config = self.distributed_setup.strategy_config
+        self.device_mesh = self.distributed_setup.mesh_context.device_mesh
+        self.moe_mesh = self.distributed_setup.mesh_context.moe_mesh
+        self._saved_ckpt_paths: list[str] = []
 
         if self.engine_config.full_determinism:
             enable_full_determinism(seed=self.engine_config.seed)
@@ -128,8 +141,27 @@ class AutomodelEngine(BaseEngine):
     def initialize(self):
         """Build the model, optimizer, LR scheduler, and checkpointer using Automodel infrastructure."""
         self.module = build_automodel_model(
-            self.model_config, self.engine_config, self.distributed_config, self.device_mesh, self.moe_mesh
+            self.model_config,
+            self.engine_config,
+            self.distributed_config,
+            self.device_mesh,
+            self.moe_mesh,
+            distributed_setup=self.distributed_setup,
         )
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        sig = inspect.signature(unwrapped.forward)
+        self._forward_params = set(sig.parameters.keys())
+        self._forward_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+        if getattr(self.engine_config, "freeze_ple_embeddings", True):
+            frozen_ple_cnt = 0
+            for pname, p in self.module.named_parameters():
+                if is_engram_table_param(pname) and p.requires_grad:
+                    p.requires_grad_(False)
+                    frozen_ple_cnt += 1
+            if frozen_ple_cnt and self.rank == 0:
+                logger.info(f"Froze {frozen_ple_cnt} Engram/PLE lookup table parameter(s) for RL.")
+
         log_gpu_memory_usage("After Automodel model build", logger=logger)
 
         if not self.engine_config.forward_only:
@@ -154,17 +186,16 @@ class AutomodelEngine(BaseEngine):
 
     def _build_optimizer(self, module):
         """Build optimizer via Automodel's build_optimizer."""
-        from nemo_automodel.components.config.loader import ConfigNode
-        from nemo_automodel.recipes.llm.train_ft import build_optimizer as automodel_build_optimizer
+        from nemo_automodel.components.optim.optimizer import build_optimizer as automodel_build_optimizer
 
         config = self.optimizer_config
 
+        opt_target = f"{config.optimizer_impl}.{config.optimizer}"
         opt_dict = {
-            "_target_": f"{config.optimizer_impl}.{config.optimizer}",
             "lr": config.lr,
             "weight_decay": config.weight_decay,
             "eps": config.eps,
-            "betas": list(config.betas),
+            "betas": tuple(config.betas),
         }
 
         if config.master_weights:
@@ -181,8 +212,7 @@ class AutomodelEngine(BaseEngine):
         if config.override_optimizer_config:
             opt_dict.update(config.override_optimizer_config)
 
-        cfg_opt = ConfigNode(opt_dict)
-        optimizers = automodel_build_optimizer(module, cfg_opt, self.distributed_config, self.device_mesh)
+        optimizers = automodel_build_optimizer(module, (opt_target, opt_dict), device_mesh=self.device_mesh)
         assert len(optimizers) == 1, f"Expected 1 optimizer, got {len(optimizers)}"
         return optimizers[0]
 
@@ -227,6 +257,9 @@ class AutomodelEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        cp_size = self._get_cp_size()
+        if cp_size > 1:
+            tu.assign_non_tensor(data, sp_size=cp_size)
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
@@ -318,11 +351,41 @@ class AutomodelEngine(BaseEngine):
             return self.device_mesh.get_group(mesh_dim="dp")
         return torch.distributed.group.WORLD
 
+    def _get_cp_size(self) -> int:
+        if self.device_mesh is not None and "cp" in self.device_mesh.mesh_dim_names:
+            return int(self.device_mesh["cp"].size())
+        return 1
+
+    def _get_cp_mesh(self):
+        if self._get_cp_size() > 1:
+            return self.device_mesh["cp"]
+        return None
+
+    def _get_cp_group(self):
+        cp_mesh = self._get_cp_mesh()
+        return cp_mesh.get_group() if cp_mesh is not None else None
+
+    def _owns_cp_attention(self) -> bool:
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        return bool(getattr(unwrapped, "_owns_cp_attention", False))
+
+    def _get_cp_pad_multiple(self) -> int:
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        cfg = getattr(unwrapped, "config", None)
+        text_cfg = getattr(cfg, "text_config", cfg)
+        compress_ratios = getattr(text_cfg, "compress_ratios", None) or ()
+        lcm = math.lcm(*(int(r) for r in compress_ratios if int(r) > 0), 1)
+        qsa_ratio = int(getattr(text_cfg, "indexer_compress_ratio", 1) or 1)
+        return max(lcm, qsa_ratio, 4)
+
     def is_mp_src_rank_with_outputs(self):
-        if self.device_mesh is not None and "tp" in self.device_mesh.mesh_dim_names:
-            if self.device_mesh["tp"].size() > 1:
-                return self.device_mesh.get_local_rank("tp") == 0
-        return True
+        is_collect = True
+        if self.device_mesh is not None:
+            if "tp" in self.device_mesh.mesh_dim_names and self.device_mesh["tp"].size() > 1:
+                is_collect = is_collect and (self.device_mesh.get_local_rank("tp") == 0)
+            if "cp" in self.device_mesh.mesh_dim_names and self.device_mesh["cp"].size() > 1:
+                is_collect = is_collect and (self.device_mesh.get_local_rank("cp") == 0)
+        return is_collect
 
     def train_mode(self, **kwargs):
         return AutomodelTrainModeCtx(self, **kwargs)
@@ -353,14 +416,20 @@ class AutomodelEngine(BaseEngine):
             raise ValueError(f"Invalid device type: {device}")
 
     def _build_checkpointer(self):
+        save_contents = set(getattr(self.checkpoint_config, "save_contents", None) or ["model", "optimizer", "extra"])
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        is_peft = bool(hasattr(unwrapped, "peft_config")) or bool(
+            getattr(self.checkpoint_config, "save_lora_only", False)
+        )
+        wants_hf_model = "hf_model" in save_contents
         ckpt_config = CheckpointingConfig(
             enabled=True,
             checkpoint_dir="checkpoints/",
-            model_save_format="safetensors",
+            model_save_format="safetensors" if (wants_hf_model or is_peft) else "torch_save",
             model_cache_dir=HF_HUB_CACHE,
             model_repo_id=self.model_config.path,
-            save_consolidated=True,
-            is_peft=False,
+            save_consolidated=wants_hf_model,
+            is_peft=is_peft,
         )
         self.checkpointer = Checkpointer(
             config=ckpt_config,
@@ -378,38 +447,72 @@ class AutomodelEngine(BaseEngine):
         max_ckpt_to_keep: Optional[int] = None,
         **kwargs,
     ) -> None:
-        """Save model, optimizer, and LR scheduler using Automodel's Checkpointer."""
+        """Save model, optimizer, LR scheduler, and per-rank RNG using Automodel's Checkpointer."""
+        save_contents = set(getattr(self.checkpoint_config, "save_contents", None) or ["model", "optimizer", "extra"])
+        os.makedirs(local_path, exist_ok=True)
+        if self.rank == 0:
+            mark_checkpoint_incomplete(local_path)
+        torch.distributed.barrier()
+
         origin_module_device = next(self.module.parameters()).device.type
         if self._is_offload_param or origin_module_device == "cpu":
             load_automodel_model_to_gpu(self.module)
+        if "optimizer" in save_contents and self._is_offload_optimizer and self.optimizer is not None:
+            load_automodel_optimizer(self.optimizer, get_device_id())
 
-        # Save model weights
-        self.checkpointer.save_model(self.module, local_path)
+        if "model" in save_contents or "hf_model" in save_contents:
+            self.checkpointer.save_model(self.module, local_path)
 
-        # Save optimizer and LR scheduler state
-        if self.optimizer is not None:
+        if "optimizer" in save_contents and self.optimizer is not None:
             scheduler_list = [self.lr_scheduler] if self.lr_scheduler is not None else None
             self.checkpointer.save_optimizer(self.optimizer, self.module, local_path, scheduler=scheduler_list)
 
+        if "extra" in save_contents:
+            rng_state = BaseCheckpointManager.get_rng_state()
+            torch.save(rng_state, os.path.join(local_path, f"rng_rank_{self.rank}.pt"))
+
         torch.distributed.barrier()
+        if self.rank == 0:
+            clear_checkpoint_incomplete(local_path)
+            self._saved_ckpt_paths.append(local_path)
+            if max_ckpt_to_keep and isinstance(max_ckpt_to_keep, int) and max_ckpt_to_keep > 0:
+                while len(self._saved_ckpt_paths) > max_ckpt_to_keep:
+                    obsolete = self._saved_ckpt_paths.pop(0)
+                    if os.path.abspath(obsolete) != os.path.abspath(local_path):
+                        shutil.rmtree(obsolete, ignore_errors=True)
+        torch.distributed.barrier()
+
         if self._is_offload_param:
             offload_automodel_model_to_cpu(self.module)
+        if self._is_offload_optimizer and self.optimizer is not None:
+            offload_automodel_optimizer(self.optimizer)
 
     def load_checkpoint(
         self, local_path: str, hdfs_path: Optional[str] = None, del_local_after_load: int = True, **kwargs
     ) -> None:
-        """Load model, optimizer, and LR scheduler using Automodel's Checkpointer."""
+        """Load model, optimizer, LR scheduler, and per-rank RNG using Automodel's Checkpointer."""
+        if is_checkpoint_incomplete(local_path):
+            raise RuntimeError(f"Refusing to load incomplete Automodel checkpoint at {local_path}")
+        load_contents = set(getattr(self.checkpoint_config, "load_contents", None) or ["model", "optimizer", "extra"])
+
         if self._is_offload_param:
             load_automodel_model_to_gpu(self.module)
 
-        model_path = os.path.join(local_path, "model")
-        if not os.path.isdir(model_path):
-            model_path = local_path
-        self.checkpointer.load_model(self.module, model_path)
+        if "model" in load_contents or "hf_model" in load_contents:
+            model_path = os.path.join(local_path, "model")
+            if not os.path.isdir(model_path):
+                model_path = local_path
+            self.checkpointer.load_model(self.module, model_path)
 
-        if self.optimizer is not None:
+        if "optimizer" in load_contents and self.optimizer is not None:
             scheduler_list = [self.lr_scheduler] if self.lr_scheduler is not None else None
             self.checkpointer.load_optimizer(self.optimizer, self.module, local_path, scheduler=scheduler_list)
+
+        if "extra" in load_contents:
+            rng_path = os.path.join(local_path, f"rng_rank_{self.rank}.pt")
+            if os.path.exists(rng_path):
+                rng_state = torch.load(rng_path, weights_only=False)
+                BaseCheckpointManager.load_rng_state(rng_state)
 
         torch.distributed.barrier()
         if self._is_offload_param:
@@ -420,9 +523,138 @@ class AutomodelEngine(BaseEngine):
 
     def get_per_tensor_param(self, **kwargs):
         load_automodel_model_to_gpu(self.module)
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        peft_config = None
+        if hasattr(unwrapped, "peft_config") and not self.model_config.lora.get("merge", False):
+            raw_peft = unwrapped.peft_config
+            peft_config = raw_peft.get("default", None) if isinstance(raw_peft, dict) else raw_peft
 
         params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        adapter = getattr(unwrapped, "state_dict_adapter", None)
+
+        if adapter is not None and peft_config is None:
+            frozen_names = {
+                pname.replace("_checkpoint_wrapped_module.", "")
+                for pname, p in self.module.named_parameters()
+                if not p.requires_grad
+            }
+            freeze_ple = bool(getattr(self.engine_config, "freeze_ple_embeddings", True))
+
+            def param_generator():
+                try:
+                    for name, param in params.items():
+                        clean_name = name.replace("_checkpoint_wrapped_module.", "")
+                        if clean_name in frozen_names:
+                            continue
+                        if freeze_ple and is_engram_table_param(clean_name):
+                            continue
+                        if (
+                            isinstance(param, DTensor)
+                            and "ep" in param.device_mesh.mesh_dim_names
+                            and clean_name.endswith((".gate_and_up_projs", ".down_projs"))
+                            and hasattr(adapter, "moe_config")
+                            and hasattr(adapter, "_expert_path_segment")
+                        ):
+                            from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
+                            from torch.distributed.tensor import Replicate, Shard
+
+                            mesh = param.device_mesh
+                            ep_dim = mesh.mesh_dim_names.index("ep")
+                            if any(
+                                i != ep_dim and isinstance(pl, Shard) and mesh.size(i) > 1
+                                for i, pl in enumerate(param.placements)
+                            ):
+                                target_placements = [
+                                    Shard(0) if i == ep_dim else Replicate()
+                                    for i in range(len(param.placements))
+                                ]
+                                param = param.redistribute(mesh, target_placements)
+
+                            n_experts = adapter.moe_config.n_routed_experts
+                            local_tensor, _, _ = get_expert_slice_for_rank(param, n_experts)
+                            ep_group = mesh.get_group("ep")
+                            ep_rank = mesh.get_local_rank("ep")
+                            ep_size = mesh["ep"].size()
+                            experts_per_rank = n_experts // ep_size
+                            remainder = n_experts % ep_size
+                            layer_num = re.search(r"layers\.(\d+)", clean_name).group(1)
+                            hf_prefix = getattr(adapter, "_hf_prefix", "model.")
+                            expert_seg = getattr(adapter, "_expert_path_segment", "ffn.experts")
+                            inter_dim = adapter.moe_config.moe_inter_dim
+                            is_gate_up = clean_name.endswith(".gate_and_up_projs")
+                            is_gated = getattr(adapter, "_is_gated_moe", True)
+
+                            for src_ep_rank in range(ep_size):
+                                if src_ep_rank < remainder:
+                                    n_src = experts_per_rank + 1
+                                    s_exp = src_ep_rank * n_src
+                                else:
+                                    n_src = experts_per_rank
+                                    s_exp = (
+                                        remainder * (experts_per_rank + 1)
+                                        + (src_ep_rank - remainder) * experts_per_rank
+                                    )
+                                if n_src == 0:
+                                    continue
+                                buf = (
+                                    local_tensor.contiguous()
+                                    if src_ep_rank == ep_rank
+                                    else torch.empty(
+                                        (n_src, *local_tensor.shape[1:]),
+                                        dtype=local_tensor.dtype,
+                                        device=local_tensor.device,
+                                    )
+                                )
+                                torch.distributed.broadcast(buf, group_src=src_ep_rank, group=ep_group)
+                                for i in range(n_src):
+                                    eid = s_exp + i
+                                    w = buf[i]
+                                    if is_gate_up:
+                                        if is_gated:
+                                            w_gate = w[:, :inter_dim].transpose(0, 1).contiguous()
+                                            w_up = w[:, inter_dim:].transpose(0, 1).contiguous()
+                                            for k_out, t_out in adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.gate_proj.weight",
+                                                w_gate,
+                                                quantization=False,
+                                            ):
+                                                yield k_out, t_out.contiguous()
+                                            for k_out, t_out in adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.up_proj.weight",
+                                                w_up,
+                                                quantization=False,
+                                            ):
+                                                yield k_out, t_out.contiguous()
+                                        else:
+                                            w_up = w.transpose(0, 1).contiguous()
+                                            for k_out, t_out in adapter.convert_single_tensor_to_hf(
+                                                f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.up_proj.weight",
+                                                w_up,
+                                                quantization=False,
+                                            ):
+                                                yield k_out, t_out.contiguous()
+                                    else:
+                                        w_down = w.transpose(0, 1).contiguous()
+                                        for k_out, t_out in adapter.convert_single_tensor_to_hf(
+                                            f"{hf_prefix}layers.{layer_num}.{expert_seg}.{eid}.down_proj.weight",
+                                            w_down,
+                                            quantization=False,
+                                        ):
+                                            yield k_out, t_out.contiguous()
+                                del buf
+                        else:
+                            unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
+                            for k_out, t_out in adapter.convert_single_tensor_to_hf(
+                                clean_name, unsharded_tensor.contiguous(), quantization=False
+                            ):
+                                yield k_out, t_out.contiguous()
+                finally:
+                    if self._is_offload_param:
+                        offload_automodel_model_to_cpu(self.module)
+
+            return param_generator(), peft_config
+
+        params = convert_weight_keys(params, unwrapped)
 
         if self._is_offload_param:
             offload_automodel_model_to_cpu(self.module)
@@ -430,9 +662,9 @@ class AutomodelEngine(BaseEngine):
         def param_generator():
             for name, param in params.items():
                 unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                yield name, unsharded_tensor
+                yield name, unsharded_tensor.contiguous()
 
-        return param_generator(), None
+        return param_generator(), peft_config
 
 
 class AutomodelEvalModeCtx(BaseEngineCtx):
@@ -494,6 +726,9 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         temperature = temperature.to(torch.float32)
         assert temperature.shape[0] == input_ids.shape[0]
 
+        cp_mesh = self._get_cp_mesh()
+        cp_enabled = cp_mesh is not None
+        owns_cp = self._owns_cp_attention()
         output_args = {}
 
         if use_remove_padding:
@@ -522,13 +757,14 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 "position_ids": position_ids_rmpad,
             }
 
-            # For TE attention backend, pass cu_seqlens
             if self.engine_config.attn_implementation == "te":
                 cu_seqlens = input_ids.offsets().to(torch.int32)
                 max_seqlen = cu_seqlens.diff().max().item()
                 model_inputs["qkv_format"] = "thd"
                 model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
                 model_inputs["max_seqlen"] = max_seqlen
+            elif owns_cp:
+                model_inputs["cu_seqlens"] = input_ids.offsets().to(torch.long)
 
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:
@@ -545,7 +781,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
                 output_args["temperature"] = temperature
 
-                input_ids = torch.nested.to_padded_tensor(
+                input_ids_padded = torch.nested.to_padded_tensor(
                     input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
                 )
 
@@ -565,7 +801,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 )
 
                 model_inputs = {
-                    "input_ids": input_ids,
+                    "input_ids": input_ids_padded,
                     "attention_mask": attention_mask,
                     "position_ids": position_ids,
                 }
@@ -574,12 +810,44 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
         extra_args = {}
-        if use_fused_kernels:
+        if use_fused_kernels and getattr(self.engine_config, "force_hf", False):
             extra_args["temperature"] = temperature_item
             extra_args["return_dict"] = True
 
         model_inputs.update(multi_modal_inputs)
         model_inputs.update(extra_args)
+
+        if cp_enabled:
+            if not owns_cp:
+                raise NotImplementedError(
+                    "AutomodelEngineWithLMHead CP currently supports models with _owns_cp_attention=True (e.g. Qwen4)"
+                )
+            from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
+                shard_batch_for_qwen3_8_flash_next_cp,
+            )
+
+            tp_mesh = (
+                self.device_mesh["tp"]
+                if (
+                    self.device_mesh is not None
+                    and "tp" in self.device_mesh.mesh_dim_names
+                    and self.device_mesh["tp"].size() > 1
+                )
+                else None
+            )
+            pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
+            _, sharded_batch, layout = shard_batch_for_qwen3_8_flash_next_cp(
+                cp_mesh=cp_mesh,
+                tp_mesh=tp_mesh,
+                batch=model_inputs,
+                loss_mask=torch.zeros_like(model_inputs["input_ids"]),
+                padding_token_id=int(pad_token_id),
+                pad_multiple=self._get_cp_pad_multiple(),
+            )
+            sharded_batch.pop("labels", None)
+            model_inputs = sharded_batch
+            output_args["cp_context"] = model_inputs["_qwen3_8_flash_next_cp_context"]
+            output_args["cp_layout"] = layout
 
         return model_inputs, output_args
 
@@ -588,11 +856,15 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         pad_mode = tu.get_non_tensor_data(data=micro_batch, key="pad_mode", default=DatasetPadMode.NO_PADDING)
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         calculate_entropy = tu.get_non_tensor_data(data=micro_batch, key="calculate_entropy", default=False)
+        cp_context = output_args.get("cp_context", None)
+        cp_layout = output_args.get("cp_layout", None)
 
         if isinstance(output, torch.Tensor):
             from types import SimpleNamespace
 
             output = SimpleNamespace(logits=output)
+
+        has_fused_log_probs = bool(use_fused_kernels and hasattr(output, "log_probs"))
 
         model_output = {}
         input_ids = micro_batch["input_ids"]
@@ -601,7 +873,18 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
             input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
             temperature_rmpad = output_args["temperature_rmpad"]
 
-            if use_fused_kernels:
+            if cp_context is not None:
+                padded_len = cp_context.global_sequence_length
+                pad_len = padded_len - input_ids_rmpad_rolled.shape[0]
+                if pad_len > 0:
+                    input_ids_rmpad_rolled = torch.nn.functional.pad(input_ids_rmpad_rolled, (0, pad_len), value=0)
+                    temperature_rmpad = torch.nn.functional.pad(temperature_rmpad, (0, pad_len), value=1.0)
+                start = cp_context.local_sequence_start
+                end = cp_context.local_sequence_end
+                input_ids_rmpad_rolled = input_ids_rmpad_rolled[start:end]
+                temperature_rmpad = temperature_rmpad[start:end]
+
+            if has_fused_log_probs:
                 log_probs = output.log_probs.squeeze(0)
                 entropy_rmpad = output.entropy.squeeze(0)
             else:
@@ -634,6 +917,24 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                             self.compute_entropy_from_logits, logits_rmpad
                         )
 
+            if cp_context is not None:
+                from nemo_automodel.components.models.qwen3_8_flash_next.cp import qwen3_8_flash_next_cp_all_gather
+
+                differentiable = torch.is_grad_enabled()
+                log_probs = qwen3_8_flash_next_cp_all_gather(
+                    log_probs.unsqueeze(0),
+                    cp_context,
+                    sequence_dim=1,
+                    differentiable=differentiable,
+                ).squeeze(0)[: cp_layout.original_seq_len]
+                if calculate_entropy:
+                    entropy_rmpad = qwen3_8_flash_next_cp_all_gather(
+                        entropy_rmpad.unsqueeze(0),
+                        cp_context,
+                        sequence_dim=1,
+                        differentiable=differentiable,
+                    ).squeeze(0)[: cp_layout.original_seq_len]
+
             if pad_mode == DatasetPadMode.NO_PADDING:
                 cu_seqlens = input_ids.offsets()
                 log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
@@ -644,7 +945,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
         else:
             response_length = tu.get_non_tensor_data(data=micro_batch, key="max_response_length", default=1024)
-            if use_fused_kernels:
+            if has_fused_log_probs:
                 log_probs = output.log_probs[:, -response_length - 1 : -1]
                 entropy = output.entropy[:, -response_length - 1 : -1]
             else:
@@ -666,15 +967,54 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     cu_seqlens = input_ids.offsets()
                     seq_lengths = cu_seqlens.diff()
                     starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
-                    logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
-                    logits_rmpad = torch.cat([t for t in logits.unbind()])
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-                    log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
-                    log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                    if calculate_entropy:
-                        entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
-                        entropy_rmpad = torch.cat([t for t in entropy.unbind()])
-                        entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+
+                    if cp_context is not None:
+                        from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
+                            qwen3_8_flash_next_cp_all_gather,
+                        )
+
+                        batch_size = micro_batch.batch_size[0]
+                        max_seq_len = cp_layout.original_seq_len
+                        labels_padded = torch.nested.to_padded_tensor(
+                            torch.nested.nested_tensor_from_jagged(input_ids_rmpad_rolled, cu_seqlens),
+                            padding=0,
+                            output_size=(batch_size, max_seq_len),
+                        )
+                        pad_len = cp_context.global_sequence_length - max_seq_len
+                        if pad_len > 0:
+                            labels_padded = torch.nn.functional.pad(labels_padded, (0, pad_len), value=0)
+                        local_labels = labels_padded[:, cp_context.local_sequence_start : cp_context.local_sequence_end]
+                        local_lp = logprobs_from_logits(
+                            logits=logits.reshape(-1, logits.shape[-1]),
+                            labels=local_labels.reshape(-1),
+                            inplace_backward=not calculate_entropy,
+                        ).view(batch_size, cp_context.local_sequence_length)
+                        differentiable = torch.is_grad_enabled()
+                        full_lp = qwen3_8_flash_next_cp_all_gather(
+                            local_lp, cp_context, sequence_dim=1, differentiable=differentiable
+                        )[:, :max_seq_len]
+                        full_lp = torch.nested.narrow(full_lp, 1, starts, seq_lengths, layout=torch.jagged)
+                        log_probs = torch.nested.nested_tensor_from_jagged(
+                            torch.cat([t for t in full_lp.unbind()]), cu_seqlens
+                        )
+                        if calculate_entropy:
+                            full_ent = qwen3_8_flash_next_cp_all_gather(
+                                entropy, cp_context, sequence_dim=1, differentiable=differentiable
+                            )[:, :max_seq_len]
+                            full_ent = torch.nested.narrow(full_ent, 1, starts, seq_lengths, layout=torch.jagged)
+                            entropy = torch.nested.nested_tensor_from_jagged(
+                                torch.cat([t for t in full_ent.unbind()]), cu_seqlens
+                            )
+                    else:
+                        logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
+                        logits_rmpad = torch.cat([t for t in logits.unbind()])
+                        log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
+                        log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
+                        if calculate_entropy:
+                            entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
+                            entropy_rmpad = torch.cat([t for t in entropy.unbind()])
+                            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
                 else:
                     raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
 
@@ -690,7 +1030,9 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         micro_batch = micro_batch.to(get_device_id())
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
 
-        with torch.autocast(device_type=device_name, dtype=torch.bfloat16):
+        use_autocast = bool(getattr(self.engine_config, "force_hf", False))
+        autocast_ctx = torch.autocast(device_type=device_name, dtype=torch.bfloat16) if use_autocast else nullcontext()
+        with autocast_ctx:
             raw_output = self.module(
                 **model_inputs,
                 use_cache=False,

@@ -59,6 +59,16 @@ def run_ppo(config, task_runner_class) -> None:
     if batch_invariant_requested(config):
         export_batch_invariant_env()
 
+    if config.actor_rollout_ref.model.get("trust_remote_code", False):
+        from transformers.dynamic_module_utils import init_hf_modules
+        from transformers.utils import HF_MODULES_CACHE
+
+        init_hf_modules()
+        py_paths = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
+        if HF_MODULES_CACHE not in py_paths:
+            py_paths.append(HF_MODULES_CACHE)
+            os.environ["PYTHONPATH"] = os.pathsep.join(py_paths)
+
     trainer_logger = config.trainer.get("logger", [])
     if "rl_insight" in ([trainer_logger] if isinstance(trainer_logger, str) else trainer_logger or []):
         os.environ["VERL_RL_INSIGHT_ENABLE"] = "1"

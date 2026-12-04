@@ -743,6 +743,9 @@ class AutomodelEngineConfig(EngineConfig):
     activation_checkpointing: bool = False
     enable_fp8: bool = False
     enable_compile: bool = False
+    language_model_only: bool = True
+    freeze_ple_embeddings: bool = True
+    force_hf: bool = False
     model_dtype: str = "fp32"
     attn_implementation: str = "flash_attention_2"
     # Backend settings
@@ -753,6 +756,7 @@ class AutomodelEngineConfig(EngineConfig):
     mp_param_dtype: str = "bf16"
     mp_reduce_dtype: str = "fp32"
     mp_output_dtype: str = "bf16"
+    mp_cast_forward_inputs: bool = False
     # Entropy computation
     entropy_from_logits_with_chunking: bool = False
     entropy_from_logits_chunk_size: int = 2048

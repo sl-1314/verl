@@ -31,6 +31,15 @@ enable_fp8: false
 # Whether to enable torch.compile for the model
 enable_compile: false
 
+# Load decoder-only weights for VLM checkpoints (e.g. Qwen4) in text RL
+language_model_only: true
+
+# Freeze Engram / PLE n-gram lookup tables during RL and skip IPC weight transfer
+freeze_ple_embeddings: true
+
+# Force native HF model instead of Automodel custom implementation (only when ep=1 and explicitly requested)
+force_hf: false
+
 # Model data type for loading weights ("fp32", "bf16", "fp16")
 model_dtype: fp32
 
@@ -62,6 +71,7 @@ moe_config:
 mp_param_dtype: bf16
 mp_reduce_dtype: fp32
 mp_output_dtype: bf16
+mp_cast_forward_inputs: false
 
 # Random seed for reproducibility
 seed: 42
