@@ -210,3 +210,51 @@ def test_automodel_build_checkpointer_uses_torch_save_by_default():
     finally:
         ti.get_dp_rank, ti.get_tp_rank, ti.get_pp_rank = orig_dp, orig_tp, orig_pp
         ti.Checkpointer = orig_cp
+
+
+def test_automodel_cp_src_rank_and_routed_experts_shard():
+    from types import SimpleNamespace
+
+    from verl.workers.engine.automodel.transformer_impl import AutomodelEngine, AutomodelEngineWithLMHead
+
+    class FakeAxis:
+        def __init__(self, sz: int, rank: int):
+            self._sz = sz
+            self._rank = rank
+
+        def size(self):
+            return self._sz
+
+        def get_local_rank(self):
+            return self._rank
+
+    class FakeMesh:
+        def __init__(self, axes: dict[str, tuple[int, int]]):
+            self._axes = {k: FakeAxis(v[0], v[1]) for k, v in axes.items()}
+            self.mesh_dim_names = tuple(axes.keys())
+
+        def __getitem__(self, key):
+            return self._axes[key]
+
+        def get_local_rank(self, key):
+            return self._axes[key].get_local_rank()
+
+    e = AutomodelEngine.__new__(AutomodelEngine)
+    e.device_mesh = FakeMesh({"dp": (2, 0), "cp": (2, 0)})
+    assert e._get_cp_size() == 2
+    assert e.is_mp_src_rank_with_outputs() is True
+
+    e.device_mesh = FakeMesh({"dp": (2, 0), "cp": (2, 1)})
+    assert e.is_mp_src_rank_with_outputs() is False
+
+    # Check _shard_routed_experts_for_cp padding & contiguous slicing for cp_size=4
+    w = AutomodelEngineWithLMHead.__new__(AutomodelEngineWithLMHead)
+    targets = torch.arange(10 * 2 * 3, dtype=torch.int64).reshape(10, 2, 3)
+    s0 = w._shard_routed_experts_for_cp(targets, seq_dim=0, cp_size=4, cp_rank=0, pad_multiple=2)
+    s3 = w._shard_routed_experts_for_cp(targets, seq_dim=0, cp_size=4, cp_rank=3, pad_multiple=2)
+    # 10 padded to multiple of 4 * 2 = 8 -> 16 -> 4 tokens per rank
+    assert tuple(s0.shape) == (4, 2, 3)
+    assert tuple(s3.shape) == (4, 2, 3)
+    assert torch.equal(s0, targets[:4])
+    assert torch.equal(s3[:2], torch.zeros((2, 2, 3), dtype=torch.int64))
+    assert torch.equal(s3[2:], torch.zeros((2, 2, 3), dtype=torch.int64))

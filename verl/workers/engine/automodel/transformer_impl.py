@@ -269,6 +269,30 @@ class AutomodelEngine(BaseEngine):
         )
         return scheduler
 
+    def _get_cp_size(self) -> int:
+        if self.device_mesh is not None and "cp" in self.device_mesh.mesh_dim_names:
+            return int(self.device_mesh["cp"].size())
+        return 1
+
+    def _get_cp_mesh(self):
+        if self._get_cp_size() > 1:
+            return self.device_mesh["cp"]
+        return None
+
+    def _get_cp_group(self):
+        cp_mesh = self._get_cp_mesh()
+        return cp_mesh.get_group() if cp_mesh is not None else None
+
+    def _get_cp_pad_multiple(self) -> int:
+        import math
+
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        cfg = getattr(unwrapped, "config", None)
+        text_cfg = getattr(cfg, "text_config", cfg)
+        compress_ratios = getattr(text_cfg, "compress_ratios", None) or ()
+        lcm = math.lcm(*(int(r) for r in compress_ratios if int(r) > 0), 1)
+        return max(int(self._packed_alignment), lcm, 1)
+
     def _build_packed_layout(self, input_ids: torch.Tensor):
         """Mirror DeepseekV41ForCausalLM's packed_layout alignment when _packed_alignment > 1."""
         if self._packed_alignment <= 1 or "seq_lens" not in self._forward_params:
@@ -284,6 +308,28 @@ class AutomodelEngine(BaseEngine):
             alignment=self._packed_alignment,
             minimum_length=total_nnz,
         )
+
+    def _shard_routed_experts_for_cp(
+        self,
+        targets: torch.Tensor,
+        *,
+        seq_dim: int,
+        cp_size: int,
+        cp_rank: int,
+        pad_multiple: int,
+    ) -> torch.Tensor:
+        """Pad and slice RouterReplay expert indices to match Automodel's contiguous CP shard."""
+        divisor = cp_size * max(int(pad_multiple or 1), 2)
+        seq_len = targets.shape[seq_dim]
+        pad_len = (-seq_len) % divisor
+        if pad_len:
+            pad_shape = list(targets.shape)
+            pad_shape[seq_dim] = pad_len
+            pad_tensor = targets.new_zeros(pad_shape)
+            targets = torch.cat((targets, pad_tensor), dim=seq_dim)
+        local_seq = targets.shape[seq_dim] // cp_size
+        start = cp_rank * local_seq
+        return targets.narrow(seq_dim, start, local_seq).contiguous()
 
     def _microbatch_router_replay_ctx(self, micro_batch: TensorDict, rr_action: Optional[str]):
         """Build per-microbatch RouterReplay context covering both forward and backward."""
@@ -304,17 +350,35 @@ class AutomodelEngine(BaseEngine):
                     "attached routed_experts to the batch before this engine call."
                 )
             use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
+            cp_size = self._get_cp_size()
+            cp_rank = self.device_mesh.get_local_rank("cp") if cp_size > 1 else 0
             if use_remove_padding:
                 targets = (routed.values() if routed.is_nested else routed).to(torch.int64)
                 layout = self._build_packed_layout(micro_batch["input_ids"])
                 if layout is not None:
                     targets = layout.pack(targets.unsqueeze(0), fill=0).squeeze(0)
+                if cp_size > 1:
+                    targets = self._shard_routed_experts_for_cp(
+                        targets,
+                        seq_dim=0,
+                        cp_size=cp_size,
+                        cp_rank=cp_rank,
+                        pad_multiple=self._get_cp_pad_multiple(),
+                    )
             else:
                 if routed.is_nested:
                     batch_size = micro_batch.batch_size[0]
                     max_seq_len = int(micro_batch["input_ids"].offsets().diff().max().item())
                     routed = torch.nested.to_padded_tensor(
                         routed, padding=0, output_size=(batch_size, max_seq_len, *routed.shape[2:])
+                    )
+                if cp_size > 1:
+                    routed = self._shard_routed_experts_for_cp(
+                        routed,
+                        seq_dim=1,
+                        cp_size=cp_size,
+                        cp_rank=cp_rank,
+                        pad_multiple=self._get_cp_pad_multiple(),
                     )
                 targets = routed.reshape(-1, *routed.shape[2:]).to(torch.int64)
             return RouterReplay.replay(list(targets.unbind(dim=1)))
@@ -328,6 +392,9 @@ class AutomodelEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        cp_size = self._get_cp_size()
+        if cp_size > 1:
+            tu.assign_non_tensor(data, sp_size=cp_size)
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True
@@ -454,10 +521,13 @@ class AutomodelEngine(BaseEngine):
         return torch.distributed.group.WORLD
 
     def is_mp_src_rank_with_outputs(self):
-        if self.device_mesh is not None and "tp" in self.device_mesh.mesh_dim_names:
-            if self.device_mesh["tp"].size() > 1:
-                return self.device_mesh.get_local_rank("tp") == 0
-        return True
+        is_collect = True
+        if self.device_mesh is not None:
+            if "tp" in self.device_mesh.mesh_dim_names and self.device_mesh["tp"].size() > 1:
+                is_collect = is_collect and (self.device_mesh.get_local_rank("tp") == 0)
+            if "cp" in self.device_mesh.mesh_dim_names and self.device_mesh["cp"].size() > 1:
+                is_collect = is_collect and (self.device_mesh.get_local_rank("cp") == 0)
+        return is_collect
 
     def train_mode(self, **kwargs):
         return AutomodelTrainModeCtx(self, **kwargs)
@@ -818,29 +888,73 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
             input_ids_rmpad_rolled = input_ids_rmpad_rolled.squeeze(0)
             temperature_rmpad = temperature_rmpad.squeeze(0)
-            output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
-            output_args["temperature_rmpad"] = temperature_rmpad
+            cp_mesh = self._get_cp_mesh()
+            if cp_mesh is not None:
+                if "packed_seq_ids" not in self._forward_params or "cp_group" not in self._forward_params:
+                    raise RuntimeError(
+                        f"Context parallelism (cp_size={self._get_cp_size()}) requires a model whose forward "
+                        "accepts prepared packed_seq_ids and cp_group (e.g. DeepseekV41ForCausalLM)."
+                    )
+                from nemo_automodel.components.models.deepseek_v41.cp import shard_cp_batch
 
-            model_inputs = {
-                "input_ids": input_ids_rmpad,
-                "attention_mask": None,
-                "position_ids": position_ids_rmpad,
-            }
+                pad_token_id = tu.get_non_tensor_data(data=micro_batch, key="pad_token_id", default=0)
+                seq_lens = input_ids.offsets().diff().to(torch.int32).unsqueeze(0)
+                pack_layout = self._build_packed_layout(input_ids)
+                packed_len = (
+                    int(pack_layout.source_indices.shape[1])
+                    if pack_layout is not None
+                    else int(input_ids_rmpad.shape[1])
+                )
+                cp_batch = {
+                    "input_ids": input_ids_rmpad,
+                    "seq_lens": seq_lens,
+                    "labels": input_ids_rmpad_rolled.unsqueeze(0),
+                }
+                _, sharded_batch, shard_layout = shard_cp_batch(
+                    cp_mesh,
+                    None,
+                    cp_batch,
+                    loss_mask=temperature_rmpad.unsqueeze(0),
+                    padding_token_id=pad_token_id,
+                    pad_multiple=self._get_cp_pad_multiple(),
+                    packed_alignment=self._packed_alignment,
+                )
+                output_args["cp_pack_layout"] = pack_layout
+                output_args["cp_packed_len"] = packed_len
+                output_args["cp_padded_seq_len"] = int(shard_layout.padded_seq_len)
+                output_args["input_ids_rmpad_rolled"] = sharded_batch["labels"].squeeze(0)
+                output_args["temperature_rmpad"] = sharded_batch["loss_mask"].squeeze(0)
+                model_inputs = {
+                    "input_ids": sharded_batch["input_ids"],
+                    "attention_mask": sharded_batch["attention_mask"],
+                    "position_ids": sharded_batch["position_ids"],
+                    "packed_seq_ids": sharded_batch["packed_seq_ids"],
+                    "cp_group": sharded_batch["cp_group"],
+                }
+            else:
+                output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
+                output_args["temperature_rmpad"] = temperature_rmpad
 
-            # V2: For TE attention backend pass cu_seqlens; for non-TE packed models (e.g. DeepSeek-V4.1)
-            # pass per-document seq_lens and qkv_format="thd".
-            if self.engine_config.attn_implementation == "te":
-                cu_seqlens = input_ids.offsets().to(torch.int32)
-                max_seqlen = cu_seqlens.diff().max().item()
-                model_inputs["qkv_format"] = "thd"
-                model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
-                model_inputs["max_seqlen"] = max_seqlen
-            elif "seq_lens" in self._forward_params:
-                model_inputs["seq_lens"] = input_ids.offsets().diff().to(torch.int32).unsqueeze(0)
-                if "qkv_format" in self._forward_params:
+                model_inputs = {
+                    "input_ids": input_ids_rmpad,
+                    "attention_mask": None,
+                    "position_ids": position_ids_rmpad,
+                }
+
+                # V2: For TE attention backend pass cu_seqlens; for non-TE packed models (e.g. DeepSeek-V4.1)
+                # pass per-document seq_lens and qkv_format="thd".
+                if self.engine_config.attn_implementation == "te":
+                    cu_seqlens = input_ids.offsets().to(torch.int32)
+                    max_seqlen = cu_seqlens.diff().max().item()
                     model_inputs["qkv_format"] = "thd"
-                if self._active_rr_action == "record":
-                    output_args["packed_layout"] = self._build_packed_layout(input_ids)
+                    model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
+                    model_inputs["max_seqlen"] = max_seqlen
+                elif "seq_lens" in self._forward_params:
+                    model_inputs["seq_lens"] = input_ids.offsets().diff().to(torch.int32).unsqueeze(0)
+                    if "qkv_format" in self._forward_params:
+                        model_inputs["qkv_format"] = "thd"
+                    if self._active_rr_action == "record":
+                        output_args["packed_layout"] = self._build_packed_layout(input_ids)
 
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:
@@ -857,30 +971,71 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 output_args["input_ids_rmpad_rolled"] = input_ids_rmpad_rolled
                 output_args["temperature"] = temperature
 
-                input_ids = torch.nested.to_padded_tensor(
+                input_ids_padded = torch.nested.to_padded_tensor(
                     input_ids, padding=pad_token_id, output_size=(batch_size, max_seq_len)
                 )
 
                 if position_ids.dim() == 3:
-                    position_ids = torch.nested.to_padded_tensor(
+                    position_ids_padded = torch.nested.to_padded_tensor(
                         position_ids, padding=0, output_size=(batch_size, 4, max_seq_len)
                     ).transpose(0, 1)
                 else:
-                    position_ids = torch.nested.to_padded_tensor(
+                    position_ids_padded = torch.nested.to_padded_tensor(
                         position_ids, padding=0, output_size=(batch_size, max_seq_len)
                     )
 
                 attention_mask_list = [torch.ones_like(t, dtype=torch.int32) for t in loss_mask]
                 attention_mask = torch.nested.as_nested_tensor(attention_mask_list, layout=torch.jagged)
-                attention_mask = torch.nested.to_padded_tensor(
+                attention_mask_padded = torch.nested.to_padded_tensor(
                     attention_mask, padding=0, output_size=(batch_size, max_seq_len)
                 )
 
-                model_inputs = {
-                    "input_ids": input_ids,
-                    "attention_mask": attention_mask,
-                    "position_ids": position_ids,
-                }
+                cp_mesh = self._get_cp_mesh()
+                if cp_mesh is not None:
+                    if "cp_group" not in self._forward_params:
+                        raise RuntimeError(
+                            f"Context parallelism (cp_size={self._get_cp_size()}) requires a model whose forward "
+                            "accepts cp_group."
+                        )
+                    from nemo_automodel.components.models.deepseek_v41.cp import shard_cp_batch
+
+                    labels_jagged = torch.nested.nested_tensor_from_jagged(
+                        input_ids_rmpad_rolled, input_ids.offsets()
+                    )
+                    labels_padded = torch.nested.to_padded_tensor(
+                        labels_jagged, padding=-100, output_size=(batch_size, max_seq_len)
+                    )
+                    temp_padded = temperature.unsqueeze(1).expand(batch_size, max_seq_len).contiguous()
+                    cp_batch = {
+                        "input_ids": input_ids_padded,
+                        "attention_mask": attention_mask_padded,
+                        "position_ids": position_ids_padded,
+                        "labels": labels_padded,
+                    }
+                    _, sharded_batch, shard_layout = shard_cp_batch(
+                        cp_mesh,
+                        None,
+                        cp_batch,
+                        loss_mask=temp_padded,
+                        padding_token_id=pad_token_id,
+                        pad_multiple=self._get_cp_pad_multiple(),
+                    )
+                    output_args["cp_max_seq_len"] = int(max_seq_len)
+                    output_args["cp_padded_seq_len"] = int(shard_layout.padded_seq_len)
+                    output_args["cp_labels_local"] = sharded_batch["labels"]
+                    output_args["cp_temperature_local"] = sharded_batch["loss_mask"]
+                    model_inputs = {
+                        "input_ids": sharded_batch["input_ids"],
+                        "attention_mask": sharded_batch["attention_mask"],
+                        "position_ids": sharded_batch["position_ids"],
+                        "cp_group": sharded_batch["cp_group"],
+                    }
+                else:
+                    model_inputs = {
+                        "input_ids": input_ids_padded,
+                        "attention_mask": attention_mask_padded,
+                        "position_ids": position_ids_padded,
+                    }
 
             else:
                 raise NotImplementedError(f"pad_mode {pad_mode} not implemented")
@@ -929,9 +1084,16 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         model_output = {}
         input_ids = micro_batch["input_ids"]
 
+        cp_group = self._get_cp_group()
         if use_remove_padding:
             input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
             temperature_rmpad = output_args["temperature_rmpad"]
+            safe_labels = input_ids_rmpad_rolled.clamp_min(0) if cp_group is not None else input_ids_rmpad_rolled
+            safe_temp = (
+                torch.where(input_ids_rmpad_rolled >= 0, temperature_rmpad, torch.ones_like(temperature_rmpad))
+                if cp_group is not None
+                else temperature_rmpad
+            )
 
             if use_fused_kernels:
                 log_probs = output.log_probs.squeeze(0)
@@ -943,7 +1105,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     logits_rmpad = logits_rmpad.full_tensor()
                 unscaled_logits_rmpad = logits_rmpad
                 if calculate_entropy or not batch_invariant:
-                    scaled_logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(
+                    scaled_logits_rmpad = logits_rmpad / safe_temp.clamp(min=1e-8).unsqueeze(-1).to(
                         logits_rmpad.dtype
                     )
                 else:
@@ -971,13 +1133,28 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 inplace_backward = not (calculate_entropy and entropy_needs_grad)
                 log_probs = logprobs_from_logits(
                     logits=unscaled_logits_rmpad if batch_invariant else scaled_logits_rmpad,
-                    labels=input_ids_rmpad_rolled,
+                    labels=safe_labels,
                     inplace_backward=inplace_backward,
                     batch_invariant=batch_invariant,
-                    temperature=temperature_rmpad if batch_invariant else None,
+                    temperature=safe_temp if batch_invariant else None,
                 )
                 if batch_invariant:
                     log_probs = log_probs + 0.0
+
+            if cp_group is not None:
+                from nemo_automodel.components.models.deepseek_v41.cp import gather_sequence
+
+                packed_len = output_args["cp_packed_len"]
+                pack_layout = output_args.get("cp_pack_layout")
+                log_probs = gather_sequence(log_probs.unsqueeze(0), cp_group)[:, :packed_len]
+                log_probs = pack_layout.restore(log_probs).squeeze(0) if pack_layout is not None else log_probs.squeeze(0)
+                if calculate_entropy:
+                    entropy_rmpad = gather_sequence(entropy_rmpad.unsqueeze(0), cp_group)[:, :packed_len]
+                    entropy_rmpad = (
+                        pack_layout.restore(entropy_rmpad).squeeze(0)
+                        if pack_layout is not None
+                        else entropy_rmpad.squeeze(0)
+                    )
 
             if pad_mode == DatasetPadMode.NO_PADDING:
                 cu_seqlens = input_ids.offsets()
@@ -999,9 +1176,15 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     logits = logits.full_tensor()
                 unscaled_logits = logits
                 temperature_1d = output_args["temperature"]
-                temperature = temperature_1d.unsqueeze(-1).unsqueeze(-1)
+                if cp_group is not None:
+                    labels_local = output_args["cp_labels_local"]
+                    temp_local = output_args["cp_temperature_local"]
+                    safe_temp_local = torch.where(labels_local >= 0, temp_local, torch.ones_like(temp_local))
+                    temperature_bcast = safe_temp_local.unsqueeze(-1)
+                else:
+                    temperature_bcast = temperature_1d.unsqueeze(-1).unsqueeze(-1)
                 if calculate_entropy or not batch_invariant:
-                    scaled_logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
+                    scaled_logits = logits / temperature_bcast.clamp(min=1e-8).to(logits.dtype)
                 else:
                     scaled_logits = logits
 
@@ -1018,7 +1201,31 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     seq_lengths = cu_seqlens.diff()
                     starts = torch.zeros_like(seq_lengths, dtype=torch.int64)
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-                    if batch_invariant:
+                    if cp_group is not None:
+                        from nemo_automodel.components.models.deepseek_v41.cp import gather_sequence
+
+                        max_seq_len = output_args["cp_max_seq_len"]
+                        labels_local = output_args["cp_labels_local"]
+                        temp_local = output_args["cp_temperature_local"]
+                        safe_temp_local = torch.where(labels_local >= 0, temp_local, torch.ones_like(temp_local))
+                        src_logits = unscaled_logits if batch_invariant else scaled_logits
+                        lp_local = logprobs_from_logits(
+                            logits=src_logits,
+                            labels=labels_local.clamp_min(0),
+                            batch_invariant=batch_invariant,
+                            temperature=safe_temp_local if batch_invariant else None,
+                        )
+                        if batch_invariant:
+                            lp_local = lp_local + 0.0
+                        lp_full = gather_sequence(lp_local, cp_group)[:, :max_seq_len].contiguous()
+                        lp_src = torch.nested.narrow(lp_full, 1, starts, seq_lengths, layout=torch.jagged)
+                        log_probs = torch.cat([t for t in lp_src.unbind()])
+                        if calculate_entropy:
+                            entropy_full = gather_sequence(entropy, cp_group)[:, :max_seq_len].contiguous()
+                            entropy = torch.nested.narrow(entropy_full, 1, starts, seq_lengths, layout=torch.jagged)
+                            entropy_rmpad = torch.cat([t for t in entropy.unbind()])
+                            entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
+                    elif batch_invariant:
                         logits_src = torch.nested.narrow(unscaled_logits, 1, starts, seq_lengths, layout=torch.jagged)
                         logits_rmpad = torch.cat([t for t in logits_src.unbind()])
                         temperature_rmpad = verl_F.expand_as_nested(temperature_1d, input_ids).values()
@@ -1036,7 +1243,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                         logits_rmpad = torch.cat([t for t in logits_src.unbind()])
                         log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
                     log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
-                    if calculate_entropy:
+                    if calculate_entropy and cp_group is None:
                         entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
                         entropy_rmpad = torch.cat([t for t in entropy.unbind()])
                         entropy = torch.nested.nested_tensor_from_jagged(entropy_rmpad, cu_seqlens)
@@ -1053,9 +1260,17 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
             recorded = torch.stack(RouterReplay.collect(), dim=1)
             if use_remove_padding:
-                layout = output_args.get("packed_layout")
-                if layout is not None:
-                    recorded = layout.restore(recorded.unsqueeze(0)).squeeze(0)
+                if cp_group is not None:
+                    from nemo_automodel.components.models.deepseek_v41.cp import gather_sequence
+
+                    packed_len = output_args["cp_packed_len"]
+                    pack_layout = output_args.get("cp_pack_layout")
+                    recorded = gather_sequence(recorded.unsqueeze(0), cp_group)[:, :packed_len]
+                    recorded = pack_layout.restore(recorded).squeeze(0) if pack_layout is not None else recorded.squeeze(0)
+                else:
+                    layout = output_args.get("packed_layout")
+                    if layout is not None:
+                        recorded = layout.restore(recorded.unsqueeze(0)).squeeze(0)
                 model_output["routed_experts"] = torch.nested.nested_tensor_from_jagged(
                     recorded.to(torch.int16), input_ids.offsets()
                 )
@@ -1063,7 +1278,15 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 batch_size = micro_batch.batch_size[0]
                 seq_lengths = input_ids.offsets().diff()
                 max_seq_len = int(seq_lengths.max().item())
-                recorded_3d = recorded.reshape(batch_size, max_seq_len, *recorded.shape[1:])
+                if cp_group is not None:
+                    from nemo_automodel.components.models.deepseek_v41.cp import gather_sequence
+
+                    padded_seq_len = output_args["cp_padded_seq_len"]
+                    local_seq = padded_seq_len // self._get_cp_size()
+                    recorded_3d = recorded.reshape(batch_size, local_seq, *recorded.shape[1:])
+                    recorded_3d = gather_sequence(recorded_3d, cp_group)[:, :max_seq_len]
+                else:
+                    recorded_3d = recorded.reshape(batch_size, max_seq_len, *recorded.shape[1:])
                 unpadded = torch.cat([recorded_3d[b, : int(seq_lengths[b].item())] for b in range(batch_size)], dim=0)
                 model_output["routed_experts"] = torch.nested.nested_tensor_from_jagged(
                     unpadded.to(torch.int16), input_ids.offsets()
