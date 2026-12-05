@@ -118,6 +118,10 @@ class AutomodelEngine(BaseEngine):
 
         self._is_offload_param = self.engine_config.param_offload
         self._is_offload_optimizer = self.engine_config.optimizer_offload
+        self._router_replay_mode: str = getattr(getattr(self.engine_config, "router_replay", None), "mode", "disabled")
+        self.enable_routing_replay: bool = self._router_replay_mode != "disabled" and not getattr(
+            self.engine_config, "forward_only", False
+        )
 
         if self.engine_config.entropy_from_logits_with_chunking:
             entropy_from_logits = verl_F.entropy_from_logits_with_chunking
@@ -163,6 +167,22 @@ class AutomodelEngine(BaseEngine):
                 logger.info(f"Froze {frozen_ple_cnt} Engram/PLE lookup table parameter(s) for RL.")
 
         log_gpu_memory_usage("After Automodel model build", logger=logger)
+
+        if self.enable_routing_replay:
+            from nemo_automodel.components.moe.router_replay import RouterReplay
+
+            n_rr = len(RouterReplay.instances())
+            if n_rr == 0:
+                raise RuntimeError(
+                    f"router_replay.mode={self._router_replay_mode!r} enabled but no RouterReplay "
+                    "instances were registered on model gates."
+                )
+            if self.rank == 0:
+                logger.info(
+                    "AutomodelEngine: router_replay enabled, mode=%s, gates=%d",
+                    self._router_replay_mode,
+                    n_rr,
+                )
 
         if not self.engine_config.forward_only:
             self.optimizer = self._build_optimizer(self.module)
@@ -279,6 +299,10 @@ class AutomodelEngine(BaseEngine):
                     float(get_dp_group_size(self.device_mesh, include_cp=True))
                 )
 
+        replay_active = bool(
+            self.enable_routing_replay
+            and tu.get_non_tensor_data(data=data, key="enable_routing_replay", default=False)
+        )
         num_micro_batches = len(micro_batches)
         for i, micro_batch in enumerate(micro_batches):
             # Signal final backward for MoE
@@ -286,9 +310,18 @@ class AutomodelEngine(BaseEngine):
                 prepare_for_final_backward([self.module])
 
             with ctx:
-                loss, meta_info = self.forward_step(micro_batch, loss_function=loss_function, forward_only=forward_only)
-                if not forward_only:
-                    loss.backward()
+                try:
+                    loss, meta_info = self.forward_step(
+                        micro_batch, loss_function=loss_function, forward_only=forward_only
+                    )
+                    if not forward_only:
+                        loss.backward()
+                finally:
+                    if replay_active:
+                        from nemo_automodel.components.moe.router_replay import RouterReplay
+
+                        RouterReplay.set_mode(None)
+                        RouterReplay.clear_indices()
             output_lst.append(meta_info)
 
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
@@ -849,7 +882,51 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
             output_args["cp_context"] = model_inputs["_qwen3_8_flash_next_cp_context"]
             output_args["cp_layout"] = layout
 
+        self._prepare_router_replay_inputs(micro_batch, output_args)
+
         return model_inputs, output_args
+
+    def _prepare_router_replay_inputs(self, micro_batch: TensorDict, output_args: dict) -> None:
+        if not self.enable_routing_replay:
+            return
+        if not tu.get_non_tensor_data(data=micro_batch, key="enable_routing_replay", default=False):
+            return
+
+        from nemo_automodel.components.moe.router_replay import RouterReplay, RouterReplayMode
+
+        forward_only = bool(getattr(self, "_current_forward_only", False))
+        if self._router_replay_mode == "R2" and forward_only:
+            RouterReplay.clear_indices()
+            RouterReplay.set_mode(RouterReplayMode.RECORD)
+            return
+
+        routed = micro_batch.get("routed_experts", None)
+        if routed is None:
+            raise RuntimeError(
+                "router_replay REPLAY: micro_batch missing 'routed_experts'. "
+                "Verify that rollout.enable_rollout_routing_replay=true (R3) or compute_log_prob (R2) "
+                "attached routed_experts to the batch."
+            )
+
+        targets = (routed.values() if routed.is_nested else routed.reshape(-1, routed.shape[-2], routed.shape[-1])).to(
+            dtype=torch.int64
+        )
+        cp_context = output_args.get("cp_context", None)
+        if cp_context is not None:
+            pad_len = cp_context.global_sequence_length - targets.shape[0]
+            if pad_len > 0:
+                targets = torch.nn.functional.pad(targets, (0, 0, 0, 0, 0, pad_len), value=0)
+            targets = targets[cp_context.local_sequence_start : cp_context.local_sequence_end]
+
+        topk = targets.shape[-1]
+        if topk > 1:
+            dup_mask = (targets == targets[..., :1]).all(dim=-1)
+            if dup_mask.any():
+                fallback = torch.arange(topk, device=targets.device, dtype=targets.dtype)
+                targets = torch.where(dup_mask.unsqueeze(-1), fallback, targets)
+
+        RouterReplay.set_replay_indices(list(targets.unbind(dim=1)))
+        RouterReplay.set_mode(RouterReplayMode.REPLAY)
 
     def prepare_model_outputs(self, output, output_args, micro_batch: TensorDict):
         use_remove_padding = tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True)
@@ -1022,12 +1099,35 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         if calculate_entropy:
             model_output["entropy"] = entropy
 
+        if (
+            self.enable_routing_replay
+            and tu.get_non_tensor_data(data=micro_batch, key="enable_routing_replay", default=False)
+            and self._router_replay_mode == "R2"
+            and bool(getattr(self, "_current_forward_only", False))
+        ):
+            from nemo_automodel.components.moe.router_replay import RouterReplay
+
+            recorded = torch.stack(RouterReplay.collect(), dim=1).to(torch.int16)
+            if cp_context is not None:
+                from nemo_automodel.components.models.qwen3_8_flash_next.cp import qwen3_8_flash_next_cp_all_gather
+
+                recorded = qwen3_8_flash_next_cp_all_gather(
+                    recorded.unsqueeze(0), cp_context, sequence_dim=1, differentiable=False
+                ).squeeze(0)[: cp_layout.original_seq_len]
+            if pad_mode == DatasetPadMode.NO_PADDING:
+                model_output["routed_experts"] = torch.nested.nested_tensor_from_jagged(
+                    recorded, input_ids.offsets()
+                )
+            else:
+                model_output["routed_experts"] = recorded
+
         return model_output
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         """Run forward pass, compute loss, and return outputs."""
         device_name = get_device_name()
         micro_batch = micro_batch.to(get_device_id())
+        self._current_forward_only = forward_only
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
 
         use_autocast = bool(getattr(self.engine_config, "force_hf", False))

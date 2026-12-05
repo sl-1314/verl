@@ -164,7 +164,10 @@ class SGLangHttpServer:
             f"SGLang http server: {rollout_mode=}, {replica_rank=}, {node_rank=}, "
             f"{nnodes=}, {cuda_visible_devices=}, role={disaggregation_role}"
         )
-        os.environ[visible_devices_keyword] = cuda_visible_devices
+        if cuda_visible_devices:
+            os.environ[visible_devices_keyword] = cuda_visible_devices
+        else:
+            os.environ.pop(visible_devices_keyword, None)
 
         assert disaggregation_role in ("null", "prefill", "decode"), (
             f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}"
@@ -906,6 +909,8 @@ class SGLangReplica(RolloutReplica):
                     ),
                 )
             )
+            if not node_cuda_visible_devices and os.environ.get(f"RAY_EXPERIMENTAL_NOSET_{visible_devices_keyword}"):
+                node_cuda_visible_devices = ",".join(map(str, range(self.gpus_per_node)))
 
             node_id = worker_node_ids[node_rank * self.gpus_per_replica_node]
             if self.is_reward_model:

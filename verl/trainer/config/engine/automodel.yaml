@@ -62,7 +62,7 @@ backend_config:
 
 # MoE settings (MoEParallelizerConfig)
 moe_config:
-  ignore_router_for_ac: false
+  ignore_router_for_ac: true
   reshard_after_forward: false
   lm_head_precision: null
   wrap_outer_model: true
@@ -93,3 +93,13 @@ entropy_from_logits_chunk_size: 2048
 
 # Whether to use checkpointing for entropy computation
 entropy_checkpointing: false
+
+# Rollout Routing Replay (R2/R3) configuration for MoE models
+router_replay:
+
+  # Target dataclass for this configuration
+  _target_: verl.workers.config.EngineRouterReplayConfig
+
+  # Router replay mode: disabled, R2, R3
+  mode: disabled
+

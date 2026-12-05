@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Qwen4-35B-A3B DAPO-Math RL Launcher (SGLang + NeMo-AutoModel + verl V1 PPOTrainerSync)
+# Default target: 4 nodes x 8 H20-3e (32 GPUs), 2K prompt + 64K response (66K).
+
+MODEL_PATH="${MODEL_PATH:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/deepsearch_files_xtssd/LLMbasemodels/huggingface.co/Qwen/Qwen4-35B-A3B}"
+TRAIN_FILE="${TRAIN_FILE:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen35_bi/data/dapo/dapo-math-17k-uniq.parquet}"
+VAL_FILE="${VAL_FILE:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen35_bi/data/dapo/aime-2024.parquet}"
+
+NNODES="${NNODES:-4}"
+NGPUS_PER_NODE="${NGPUS_PER_NODE:-8}"
+
+# 4D Parallelism knobs for Automodel
+CP_SIZE="${CP_SIZE:-4}"
+EP_SIZE="${EP_SIZE:-8}"
+DP_REPLICATE="${DP_REPLICATE:-1}"
+DISPATCHER="${DISPATCHER:-deepep}"
+if [[ "${EP_SIZE}" == "1" ]]; then
+  DISPATCHER="torch"
+fi
+if [[ -z "${ATTN_BACKEND:-}" ]]; then
+  if [[ "${CP_SIZE}" -ge 4 ]]; then
+    ATTN_BACKEND="fa4"
+  else
+    ATTN_BACKEND="flex"
+  fi
+fi
+
+# Sequence & Batch knobs (2K + 64K = 66K)
+PROMPT_LEN="${PROMPT_LEN:-2048}"
+RESP_LEN="${RESP_LEN:-65536}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-$((PROMPT_LEN + RESP_LEN + 2048))}"
+MAX_TOK_PER_GPU="${MAX_TOK_PER_GPU:-$(( (PROMPT_LEN + RESP_LEN + 2048 + CP_SIZE - 1) / CP_SIZE ))}"
+if [[ "${MAX_TOK_PER_GPU}" -lt 16384 ]]; then
+  MAX_TOK_PER_GPU=16384
+fi
+
+TRAIN_BS="${TRAIN_BS:-32}"
+MINI_BS="${MINI_BS:-32}"
+ROLLOUT_N="${ROLLOUT_N:-8}"
+ROLLOUT_TP="${ROLLOUT_TP:-8}"
+ROLLOUT_EP="${ROLLOUT_EP:-8}"
+ROLLOUT_GPU_MEM="${ROLLOUT_GPU_MEM:-0.65}"
+ROLLOUT_MAX_REQS="${ROLLOUT_MAX_REQS:-16}"
+ROLLOUT_CHUNK="${ROLLOUT_CHUNK:-8192}"
+
+TOTAL_STEPS="${TOTAL_STEPS:-5}"
+VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-false}"
+TEST_FREQ="${TEST_FREQ:--1}"
+SAVE_FREQ="${SAVE_FREQ:--1}"
+FILTER_GROUPS="${FILTER_GROUPS:-true}"
+ROUTER_REPLAY_MODE="${ROUTER_REPLAY_MODE:-disabled}"
+ENABLE_ROLLOUT_R3="false"
+if [[ "${ROUTER_REPLAY_MODE}" == "R3" ]]; then
+  ENABLE_ROLLOUT_R3="true"
+fi
+GATE_PRECISION="${GATE_PRECISION:-float32}"
+EXP_NAME="${EXP_NAME:-qwen4_cp${CP_SIZE}_ep${EP_SIZE}_dpr${DP_REPLICATE}_${ATTN_BACKEND}_${DISPATCHER}}"
+PROJECT_NAME="${PROJECT_NAME:-qwen4_35b_dapo}"
+CKPT_DIR="${CKPT_DIR:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen4_dapo/checkpoints/${EXP_NAME}}"
+
+OVERLONG_LEN="${OVERLONG_LEN:-4096}"
+if [[ "${OVERLONG_LEN}" -ge "${RESP_LEN}" ]]; then
+  OVERLONG_LEN="$((RESP_LEN / 4))"
+fi
+
+CMD=(
+  python -P -u -m verl.trainer.main_ppo
+  model_engine=automodel
+  "data.train_files=${TRAIN_FILE}"
+  "data.val_files=${VAL_FILE}"
+  "data.train_batch_size=${TRAIN_BS}"
+  "data.max_prompt_length=${PROMPT_LEN}"
+  "data.max_response_length=${RESP_LEN}"
+  data.filter_overlong_prompts=true
+  data.truncation=error
+  "actor_rollout_ref.model.path=${MODEL_PATH}"
+  actor_rollout_ref.model.trust_remote_code=true
+  actor_rollout_ref.model.use_remove_padding=true
+  actor_rollout_ref.hybrid_engine=true
+  actor_rollout_ref.actor.automodel.distributed_strategy=fsdp2
+  "actor_rollout_ref.actor.automodel.ep_size=${EP_SIZE}"
+  "actor_rollout_ref.actor.automodel.cp_size=${CP_SIZE}"
+  "actor_rollout_ref.actor.automodel.dp_replicate_size=${DP_REPLICATE}"
+  actor_rollout_ref.actor.automodel.tp_size=1
+  actor_rollout_ref.actor.automodel.pp_size=1
+  actor_rollout_ref.actor.automodel.language_model_only=true
+  actor_rollout_ref.actor.automodel.freeze_ple_embeddings=true
+  actor_rollout_ref.actor.automodel.activation_checkpointing=true
+  "actor_rollout_ref.actor.automodel.router_replay.mode=${ROUTER_REPLAY_MODE}"
+  actor_rollout_ref.actor.automodel.param_offload=true
+  actor_rollout_ref.actor.automodel.optimizer_offload=true
+  actor_rollout_ref.actor.automodel.model_dtype=bf16
+  actor_rollout_ref.actor.automodel.mp_param_dtype=bf16
+  actor_rollout_ref.actor.automodel.mp_reduce_dtype=bf16
+  actor_rollout_ref.actor.automodel.mp_output_dtype=null
+  actor_rollout_ref.actor.automodel.mp_cast_forward_inputs=false
+  "actor_rollout_ref.actor.automodel.backend_config.attn=${ATTN_BACKEND}"
+  "actor_rollout_ref.actor.automodel.backend_config.dispatcher=${DISPATCHER}"
+  actor_rollout_ref.actor.automodel.backend_config.experts=torch_mm
+  actor_rollout_ref.actor.automodel.backend_config.linear=torch
+  actor_rollout_ref.actor.automodel.backend_config.rms_norm=torch_fp32
+  actor_rollout_ref.actor.automodel.backend_config.rope_fusion=false
+  "actor_rollout_ref.actor.automodel.backend_config.gate_precision=${GATE_PRECISION}"
+  actor_rollout_ref.actor.automodel.backend_config.enable_hf_state_dict_adapter=true
+  actor_rollout_ref.actor.optim.lr=1e-6
+  actor_rollout_ref.actor.optim.lr_warmup_steps=0
+  "actor_rollout_ref.actor.ppo_mini_batch_size=${MINI_BS}"
+  "actor_rollout_ref.actor.ppo_max_token_len_per_gpu=${MAX_TOK_PER_GPU}"
+  actor_rollout_ref.actor.use_kl_loss=false
+  actor_rollout_ref.actor.entropy_coeff=0.0
+  actor_rollout_ref.actor.clip_ratio_low=0.2
+  actor_rollout_ref.actor.clip_ratio_high=0.28
+  actor_rollout_ref.actor.loss_agg_mode=token-mean
+  actor_rollout_ref.rollout.name=sglang
+  actor_rollout_ref.rollout.mode=async
+  actor_rollout_ref.rollout.load_format=auto
+  actor_rollout_ref.rollout.dtype=bfloat16
+  "actor_rollout_ref.rollout.tensor_model_parallel_size=${ROLLOUT_TP}"
+  actor_rollout_ref.rollout.data_parallel_size=1
+  "actor_rollout_ref.rollout.expert_parallel_size=${ROLLOUT_EP}"
+  "actor_rollout_ref.rollout.n=${ROLLOUT_N}"
+  actor_rollout_ref.rollout.enforce_eager=false
+  actor_rollout_ref.rollout.free_cache_engine=true
+  "actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM}"
+  "actor_rollout_ref.rollout.max_model_len=${MAX_MODEL_LEN}"
+  "actor_rollout_ref.rollout.prompt_length=${PROMPT_LEN}"
+  "actor_rollout_ref.rollout.response_length=${RESP_LEN}"
+  "actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu=${MAX_TOK_PER_GPU}"
+  "actor_rollout_ref.rollout.enable_rollout_routing_replay=${ENABLE_ROLLOUT_R3}"
+  actor_rollout_ref.rollout.temperature=1.0
+  actor_rollout_ref.rollout.checkpoint_engine.backend=naive
+  actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes=512
+  +actor_rollout_ref.rollout.engine_kwargs.sglang.language_model_only=true
+  +actor_rollout_ref.rollout.engine_kwargs.sglang.admin_api_key=qwen4-dapo-key
+  "+actor_rollout_ref.rollout.engine_kwargs.sglang.chunked_prefill_size=${ROLLOUT_CHUNK}"
+  "+actor_rollout_ref.rollout.engine_kwargs.sglang.max_running_requests=${ROLLOUT_MAX_REQS}"
+  +actor_rollout_ref.rollout.engine_kwargs.sglang.watchdog_timeout=1800
+  algorithm.adv_estimator=grpo
+  algorithm.use_kl_in_reward=false
+  "algorithm.filter_groups.enable=${FILTER_GROUPS}"
+  algorithm.filter_groups.metric=reward
+  reward.reward_manager.name=dapo
+  "+reward.reward_kwargs.max_resp_len=${RESP_LEN}"
+  +reward.reward_kwargs.overlong_buffer_cfg.enable=true
+  "+reward.reward_kwargs.overlong_buffer_cfg.len=${OVERLONG_LEN}"
+  +reward.reward_kwargs.overlong_buffer_cfg.penalty_factor=1.0
+  +reward.reward_kwargs.overlong_buffer_cfg.log=false
+  trainer.v1.trainer_mode=sync
+  "trainer.logger=[console,tensorboard]"
+  "trainer.project_name=${PROJECT_NAME}"
+  "trainer.experiment_name=${EXP_NAME}"
+  "trainer.n_gpus_per_node=${NGPUS_PER_NODE}"
+  "trainer.nnodes=${NNODES}"
+  trainer.total_epochs=1
+  "trainer.total_training_steps=${TOTAL_STEPS}"
+  "trainer.val_before_train=${VAL_BEFORE_TRAIN}"
+  "trainer.test_freq=${TEST_FREQ}"
+  "trainer.save_freq=${SAVE_FREQ}"
+  "trainer.default_local_dir=${CKPT_DIR}"
+  "$@"
+)
+
+if [[ "${DRY_RUN:-0}" == "1" ]]; then
+  printf '[DRY_RUN] Command:\n  %q' "${CMD[0]}"
+  printf ' %q' "${CMD[@]:1}"
+  printf '\n'
+  exit 0
+fi
+
+"${CMD[@]}"

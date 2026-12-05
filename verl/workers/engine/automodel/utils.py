@@ -230,6 +230,15 @@ def build_automodel_model(
         backend_kwargs = dict(engine_config.backend_config)
         kwargs["backend"] = BackendConfig(**backend_kwargs)
 
+    rr_mode = getattr(getattr(engine_config, "router_replay", None), "mode", "disabled")
+    if rr_mode != "disabled" and not getattr(engine_config, "forward_only", False) and not kwargs.get("force_hf", False):
+        from nemo_automodel.components.moe.router_replay import RouterReplay
+
+        RouterReplay.clear_registry()
+        moe_overrides = dict(kwargs.get("moe_overrides") or {})
+        moe_overrides["enable_routing_replay"] = True
+        kwargs["moe_overrides"] = moe_overrides
+
     if hasattr(_cfg, "vision_config") or "conditionalgeneration" in _arch:
         kwargs["language_model_only"] = bool(getattr(engine_config, "language_model_only", True))
 
