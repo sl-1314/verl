@@ -160,7 +160,10 @@ class SGLangHttpServer:
             f"SGLang http server: {rollout_mode=}, {replica_rank=}, {node_rank=}, "
             f"{nnodes=}, {cuda_visible_devices=}, role={disaggregation_role}"
         )
-        os.environ[visible_devices_keyword] = cuda_visible_devices
+        if cuda_visible_devices:
+            os.environ[visible_devices_keyword] = cuda_visible_devices
+        else:
+            os.environ.pop(visible_devices_keyword, None)
 
         assert disaggregation_role in ("null", "prefill", "decode"), (
             f"disaggregation_role must be 'null'|'prefill'|'decode', got {disaggregation_role!r}"
