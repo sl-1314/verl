@@ -675,16 +675,18 @@ class AutomodelEngine(BaseEngine):
         return self._rollout_weight_quantizer(per_tensor_param)
 
     def get_per_tensor_param(self, **kwargs):
-        load_automodel_model_to_gpu(self.module)
-
         unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
         peft_config = None
         if hasattr(unwrapped, "peft_config") and not self.model_config.lora.get("merge", False):
             raw_peft = unwrapped.peft_config
             peft_config = raw_peft.get("default", None) if isinstance(raw_peft, dict) else raw_peft
 
-        params = self.module.state_dict()
         adapter = getattr(unwrapped, "state_dict_adapter", None)
+        stream_from_cpu = bool(self._is_offload_param and adapter is not None and peft_config is None)
+        if not stream_from_cpu:
+            load_automodel_model_to_gpu(self.module)
+
+        params = self.module.state_dict()
 
         if adapter is not None and peft_config is None:
             frozen_names = {
@@ -694,34 +696,54 @@ class AutomodelEngine(BaseEngine):
             }
 
             def param_generator():
+                dev = get_device_id()
+                step_count = 0
                 try:
                     for name, param in params.items():
                         clean_name = name.replace("_checkpoint_wrapped_module.", "")
                         if clean_name in frozen_names:
                             continue
+                        temp_gpu_refs = ()
+                        if stream_from_cpu and not param.is_cuda:
+                            if isinstance(param, DTensor):
+                                loc_gpu = param.to_local().to(dev, non_blocking=False)
+                                param_gpu = DTensor.from_local(
+                                    loc_gpu,
+                                    param.device_mesh,
+                                    param.placements,
+                                    shape=param.shape,
+                                    stride=param.stride(),
+                                )
+                                temp_gpu_refs = (loc_gpu, param_gpu)
+                            else:
+                                param_gpu = param.to(dev, non_blocking=False)
+                                temp_gpu_refs = (param_gpu,)
+                        else:
+                            param_gpu = param
+
                         if (
-                            isinstance(param, DTensor)
-                            and "ep" in param.device_mesh.mesh_dim_names
+                            isinstance(param_gpu, DTensor)
+                            and "ep" in param_gpu.device_mesh.mesh_dim_names
                             and clean_name.endswith((".gate_and_up_projs", ".down_projs"))
                             and hasattr(adapter, "moe_config")
                         ):
                             from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
                             from torch.distributed.tensor import Replicate, Shard
 
-                            mesh = param.device_mesh
+                            mesh = param_gpu.device_mesh
                             ep_dim = mesh.mesh_dim_names.index("ep")
                             if any(
                                 i != ep_dim and isinstance(pl, Shard) and mesh.size(i) > 1
-                                for i, pl in enumerate(param.placements)
+                                for i, pl in enumerate(param_gpu.placements)
                             ):
                                 target_placements = [
                                     Shard(0) if i == ep_dim else Replicate()
-                                    for i in range(len(param.placements))
+                                    for i in range(len(param_gpu.placements))
                                 ]
-                                param = param.redistribute(mesh, target_placements)
+                                param_gpu = param_gpu.redistribute(mesh, target_placements)
 
                             n_experts = adapter.moe_config.n_routed_experts
-                            local_tensor, _, _ = get_expert_slice_for_rank(param, n_experts)
+                            local_tensor, _, _ = get_expert_slice_for_rank(param_gpu, n_experts)
                             ep_group = mesh.get_group("ep")
                             ep_rank = mesh.get_local_rank("ep")
                             ep_size = mesh["ep"].size()
@@ -770,6 +792,7 @@ class AutomodelEngine(BaseEngine):
                                                 w_up,
                                                 quantization=False,
                                             )
+                                            del w_gate, w_up
                                         else:
                                             w_up = w.transpose(0, 1).contiguous()
                                             yield from adapter.convert_single_tensor_to_hf(
@@ -777,6 +800,7 @@ class AutomodelEngine(BaseEngine):
                                                 w_up,
                                                 quantization=False,
                                             )
+                                            del w_up
                                     else:
                                         w_down = w.transpose(0, 1).contiguous()
                                         yield from adapter.convert_single_tensor_to_hf(
@@ -784,15 +808,24 @@ class AutomodelEngine(BaseEngine):
                                             w_down,
                                             quantization=False,
                                         )
+                                        del w_down
                                 del buf
+                            del local_tensor, param_gpu, temp_gpu_refs
+                            if stream_from_cpu:
+                                torch.cuda.empty_cache()
                         else:
-                            unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
+                            unsharded_tensor = param_gpu.full_tensor() if isinstance(param_gpu, DTensor) else param_gpu
                             yield from adapter.convert_single_tensor_to_hf(
                                 clean_name, unsharded_tensor, quantization=False
                             )
+                            del unsharded_tensor, param_gpu, temp_gpu_refs
+                            step_count += 1
+                            if stream_from_cpu and step_count % 16 == 0:
+                                torch.cuda.empty_cache()
                 finally:
                     if self._is_offload_param:
                         offload_automodel_model_to_cpu(self.module)
+                    torch.cuda.empty_cache()
 
             return self._quantize_for_rollout(param_generator()), peft_config
 

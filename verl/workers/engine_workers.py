@@ -846,6 +846,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             resume_weights = self.config.rollout.free_cache_engine
         if resume_weights:
             await self.rollout.resume(tags=["weights"])
+            # Only tp_rank==0 issues the HTTP resume call; peer ranks must wait before
+            # touching GPU memory for Automodel parameter export/gathering.
+            await asyncio.to_thread(torch.distributed.barrier)
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
