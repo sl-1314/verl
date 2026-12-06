@@ -323,9 +323,13 @@ class AutomodelEngine(BaseEngine):
         return torch.distributed.group.WORLD
 
     def is_mp_src_rank_with_outputs(self):
-        if self.device_mesh is not None and "tp" in self.device_mesh.mesh_dim_names:
-            if self.device_mesh["tp"].size() > 1:
-                return self.device_mesh.get_local_rank("tp") == 0
+        if self.device_mesh is not None:
+            if "tp" in self.device_mesh.mesh_dim_names and self.device_mesh["tp"].size() > 1:
+                if self.device_mesh.get_local_rank("tp") != 0:
+                    return False
+            if "cp" in self.device_mesh.mesh_dim_names and self.device_mesh["cp"].size() > 1:
+                if self.device_mesh.get_local_rank("cp") != 0:
+                    return False
         return True
 
     def train_mode(self, **kwargs):
@@ -586,6 +590,55 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 model_inputs["qkv_format"] = "thd"
                 model_inputs["cu_seqlens"] = cu_seqlens
 
+            if (
+                self.device_mesh is not None
+                and "cp" in self.device_mesh.mesh_dim_names
+                and self.device_mesh["cp"].size() > 1
+            ):
+                base_mod = getattr(self.module, "_fsdp_wrapped_module", self.module)
+                if hasattr(base_mod, "prepare_model_inputs_for_cp"):
+                    cp_mesh = self.device_mesh["cp"]
+                    cu_seqlens = model_inputs.get("cu_seqlens")
+                    if cu_seqlens is None:
+                        cu_seqlens = input_ids.offsets().to(torch.int32)
+                    cp_batch = {
+                        "input_ids": input_ids_rmpad,
+                        "labels": input_ids_rmpad_rolled.unsqueeze(0),
+                        "position_ids": position_ids_rmpad,
+                        "cu_seqlens": cu_seqlens,
+                        "qkv_format": "thd",
+                    }
+                    cp_sharder = base_mod.prepare_model_inputs_for_cp(cp_batch).get("cp_sharder")
+                    if cp_sharder is not None:
+                        _, local_batch, layout = cp_sharder.shard_batch(cp_mesh, None, cp_batch, padding_token_id=0)
+                        local_labels = local_batch.pop("labels").squeeze(0).clamp(min=0)
+                        cp_ctx = local_batch["_qwen3_8_flash_next_cp_context"]
+                        orig_seq_len = layout.original_seq_len
+                        start, end = cp_ctx.local_sequence_start, cp_ctx.local_sequence_end
+                        if end <= orig_seq_len:
+                            local_temp = temperature_rmpad[start:end]
+                        elif start >= orig_seq_len:
+                            local_temp = torch.ones(
+                                (end - start,), dtype=temperature_rmpad.dtype, device=temperature_rmpad.device
+                            )
+                        else:
+                            local_temp = torch.cat(
+                                (
+                                    temperature_rmpad[start:orig_seq_len],
+                                    torch.ones(
+                                        (end - orig_seq_len,),
+                                        dtype=temperature_rmpad.dtype,
+                                        device=temperature_rmpad.device,
+                                    ),
+                                ),
+                                dim=0,
+                            )
+                        model_inputs = local_batch
+                        output_args["input_ids_rmpad_rolled"] = local_labels
+                        output_args["temperature_rmpad"] = local_temp
+                        output_args["cp_context"] = cp_ctx
+                        output_args["cp_orig_seq_len"] = orig_seq_len
+
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:
                 input_ids = micro_batch["input_ids"]
@@ -707,6 +760,19 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                         entropy_rmpad = torch.utils.checkpoint.checkpoint(
                             self.compute_entropy_from_logits, logits_scaled
                         )
+
+            cp_ctx = output_args.get("cp_context")
+            if cp_ctx is not None:
+                from nemo_automodel.components.models.qwen3_8_flash_next.cp import qwen3_8_flash_next_cp_all_gather
+
+                orig_seq_len = output_args["cp_orig_seq_len"]
+                log_probs = qwen3_8_flash_next_cp_all_gather(
+                    log_probs.unsqueeze(0), cp_ctx, sequence_dim=1, differentiable=True
+                ).squeeze(0)[:orig_seq_len]
+                if calculate_entropy:
+                    entropy_rmpad = qwen3_8_flash_next_cp_all_gather(
+                        entropy_rmpad.unsqueeze(0), cp_ctx, sequence_dim=1, differentiable=True
+                    ).squeeze(0)[:orig_seq_len]
 
             if pad_mode == DatasetPadMode.NO_PADDING:
                 cu_seqlens = input_ids.offsets()

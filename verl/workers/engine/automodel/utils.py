@@ -85,11 +85,15 @@ def build_distributed_config_from_engine_config(engine_config, world_size):
 
         from verl.utils.tensor.torch_dtypes import PrecisionType
 
+        _is_bi_or_aligned = bool(
+            getattr(engine_config, "batch_invariant", False)
+            or (engine_config.backend_config or {}).get("aligned_mode", False)
+        )
         mp_policy = MixedPrecisionPolicy(
             param_dtype=PrecisionType.to_dtype(engine_config.mp_param_dtype),
             reduce_dtype=PrecisionType.to_dtype(engine_config.mp_reduce_dtype),
-            output_dtype=PrecisionType.to_dtype(engine_config.mp_output_dtype),
-            cast_forward_inputs=True,
+            output_dtype=None if _is_bi_or_aligned else PrecisionType.to_dtype(engine_config.mp_output_dtype),
+            cast_forward_inputs=False if _is_bi_or_aligned else True,
         )
 
         distributed_config = FSDP2Config(
