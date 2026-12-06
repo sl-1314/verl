@@ -752,6 +752,7 @@ class AutomodelEngineConfig(EngineConfig):
     backend_config: dict = field(default_factory=dict)
     # MoE settings
     moe_config: dict = field(default_factory=dict)
+    moe_overrides: dict = field(default_factory=dict)
     # Mixed precision policy
     mp_param_dtype: str = "bf16"
     mp_reduce_dtype: str = "fp32"

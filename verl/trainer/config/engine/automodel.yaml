@@ -67,6 +67,10 @@ moe_config:
   lm_head_precision: null
   wrap_outer_model: true
 
+# Optional MoEConfig field overrides merged into model moe_defaults (null values ignored)
+moe_overrides:
+  aux_loss_coeff: null
+
 # Mixed precision policy (FSDP2 MixedPrecisionPolicy)
 mp_param_dtype: bf16
 mp_reduce_dtype: fp32

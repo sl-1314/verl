@@ -56,6 +56,7 @@ if [[ "${ROUTER_REPLAY_MODE}" == "R3" ]]; then
   ENABLE_ROLLOUT_R3="true"
 fi
 GATE_PRECISION="${GATE_PRECISION:-float32}"
+AUX_LOSS_COEFF="${AUX_LOSS_COEFF:-null}"
 EXP_NAME="${EXP_NAME:-qwen4_cp${CP_SIZE}_ep${EP_SIZE}_dpr${DP_REPLICATE}_${ATTN_BACKEND}_${DISPATCHER}}"
 PROJECT_NAME="${PROJECT_NAME:-qwen4_35b_dapo}"
 CKPT_DIR="${CKPT_DIR:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen4_dapo/checkpoints/${EXP_NAME}}"
@@ -103,6 +104,7 @@ CMD=(
   actor_rollout_ref.actor.automodel.backend_config.rms_norm=torch_fp32
   actor_rollout_ref.actor.automodel.backend_config.rope_fusion=false
   "actor_rollout_ref.actor.automodel.backend_config.gate_precision=${GATE_PRECISION}"
+  "actor_rollout_ref.actor.automodel.moe_overrides.aux_loss_coeff=${AUX_LOSS_COEFF}"
   actor_rollout_ref.actor.automodel.backend_config.enable_hf_state_dict_adapter=true
   actor_rollout_ref.actor.optim.lr=1e-6
   actor_rollout_ref.actor.optim.lr_warmup_steps=0

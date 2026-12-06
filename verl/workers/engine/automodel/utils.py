@@ -230,6 +230,16 @@ def build_automodel_model(
         backend_kwargs = dict(engine_config.backend_config)
         kwargs["backend"] = BackendConfig(**backend_kwargs)
 
+    if not kwargs.get("force_hf", False):
+        cfg_moe_overrides = getattr(engine_config, "moe_overrides", None)
+        if cfg_moe_overrides:
+            moe_overrides = dict(kwargs.get("moe_overrides") or {})
+            for key, val in dict(cfg_moe_overrides).items():
+                if val is not None:
+                    moe_overrides[key] = val
+            if moe_overrides:
+                kwargs["moe_overrides"] = moe_overrides
+
     rr_mode = getattr(getattr(engine_config, "router_replay", None), "mode", "disabled")
     if rr_mode != "disabled" and not getattr(engine_config, "forward_only", False) and not kwargs.get("force_hf", False):
         from nemo_automodel.components.moe.router_replay import RouterReplay
