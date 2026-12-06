@@ -50,6 +50,10 @@ backend_config:
   enable_fsdp_optimizations: false
   fake_balanced_gate: false
   fake_gate_noise: 0.0
+  aligned_mode: false
+
+# Batch-invariant logprobs mode (FP32 temperature + SGLang BI log_softmax)
+batch_invariant: false
 
 # MoE settings (MoEParallelizerConfig)
 moe_config:

@@ -288,15 +288,27 @@ class HFModelConfig(BaseConfig):
             )
         except ValueError as error:
             lookup_error = error.__cause__ or error.__context__
-            if not isinstance(lookup_error, KeyError) or lookup_error.args != ("deepseek_v4",):
+            if not isinstance(lookup_error, KeyError):
                 raise
-            from vllm.transformers_utils.config import get_config
+            missing_type = lookup_error.args[0] if lookup_error.args else None
+            if missing_type in ("qwen4_moe", "qwen4_moe_text", "qwen3_8_flash_next", "qwen3_8_flash_next_text"):
+                import nemo_automodel._transformers.registry  # noqa: F401 - registers Qwen4/Qwen3.8 AutoConfig
 
-            self.hf_config = get_config(
-                self.local_hf_config_path,
-                trust_remote_code=self.trust_remote_code,
-                attn_implementation=attn_implementation,
-            )
+                self.hf_config = AutoConfig.from_pretrained(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            elif missing_type == "deepseek_v4":
+                from vllm.transformers_utils.config import get_config
+
+                self.hf_config = get_config(
+                    self.local_hf_config_path,
+                    trust_remote_code=self.trust_remote_code,
+                    attn_implementation=attn_implementation,
+                )
+            else:
+                raise
 
         override_config_kwargs = {}
 

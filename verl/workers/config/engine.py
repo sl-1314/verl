@@ -758,6 +758,7 @@ class AutomodelEngineConfig(EngineConfig):
     entropy_from_logits_chunk_size: int = 2048
     use_torch_compile: bool = True
     entropy_checkpointing: bool = False
+    batch_invariant: bool = False
 
     def __post_init__(self):
         super().__post_init__()

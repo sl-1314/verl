@@ -71,7 +71,9 @@ def gather_from_labels(data: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
     return output
 
 
-def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=False, temperature=None):
+def logprobs_from_logits(
+    logits, labels, inplace_backward=True, batch_invariant=False, temperature=None, sglang_bi=False
+):
     """
     Compute per-token log-probabilities for the given labels.
 
@@ -84,12 +86,14 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
         logits (Tensor): Model outputs of shape (..., vocab_size).
         labels (LongTensor): True class indices of shape matching logits[..., :-1].
         inplace_backward (bool): If True and Flash-Attn is available, perform backward in-place.
-        batch_invariant (bool): If True, compute the log-probabilities the way the vLLM sampler reports them:
+        batch_invariant (bool): If True, compute the log-probabilities the way the vLLM/SGLang sampler reports them:
             fp32 logits divided by the fp32 per-row ``temperature`` (unscaled when ``None`` or below 1e-5),
             fp32 log_softmax over the full vocabulary, then gather. Returns float32 regardless of the logits
             dtype, and ``inplace_backward`` is unused.
         temperature (Tensor, optional): Per-row temperature for the ``batch_invariant`` path, which takes
             unscaled logits. The other paths expect logits that are already scaled.
+        sglang_bi (bool): If True alongside ``batch_invariant``, use SGLang's batch-invariant Triton
+            ``log_softmax`` with exact analytical backward for bitwise parity.
 
     Returns:
         Tensor: Log-probabilities of the target labels, shape logits.shape[:-1].
@@ -101,7 +105,9 @@ def logprobs_from_logits(logits, labels, inplace_backward=True, batch_invariant=
         temperatures = [None] * len(logits.split(chunk_size)) if temperature is None else temperature.split(chunk_size)
         return torch.cat(
             [
-                checkpoint(_sampler_chunk_logprobs, chunk_logits, chunk_labels, chunk_temperature, use_reentrant=False)
+                checkpoint(
+                    _sampler_chunk_logprobs, chunk_logits, chunk_labels, chunk_temperature, sglang_bi, use_reentrant=False
+                )
                 for chunk_logits, chunk_labels, chunk_temperature in zip(
                     logits.split(chunk_size), labels.split(chunk_size), temperatures, strict=True
                 )
@@ -227,15 +233,39 @@ def logprobs_from_logits_v2(logits: torch.FloatTensor, labels: torch.Tensor) -> 
     return logprobs_labels
 
 
+class _SGLangBILogSoftmaxFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, dim: int):
+        from sglang.srt.batch_invariant_ops.batch_invariant_ops import log_softmax as _bi_log_softmax
+
+        out = _bi_log_softmax(x, dim=dim)
+        ctx.save_for_backward(out)
+        ctx.dim = dim
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        (out,) = ctx.saved_tensors
+        probs = torch.exp(out)
+        dx = grad_out - probs * grad_out.sum(dim=ctx.dim, keepdim=True)
+        return dx, None
+
+
 def _sampler_chunk_logprobs(
-    chunk_logits: torch.Tensor, chunk_labels: torch.Tensor, chunk_temperature: Optional[torch.Tensor]
+    chunk_logits: torch.Tensor,
+    chunk_labels: torch.Tensor,
+    chunk_temperature: Optional[torch.Tensor],
+    sglang_bi: bool = False,
 ) -> torch.Tensor:
     chunk_logits = chunk_logits.float()
     if chunk_temperature is not None:
-        # vLLM samples greedily below this temperature and reports the log-probs of the unscaled logits
+        # vLLM/SGLang samples greedily below this temperature and reports the log-probs of the unscaled logits
         chunk_temperature = torch.where(chunk_temperature < 1e-5, 1.0, chunk_temperature.float())
         chunk_logits = chunk_logits / chunk_temperature.unsqueeze(-1)
-    chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
+    if sglang_bi and chunk_logits.is_cuda:
+        chunk_logprobs = _SGLangBILogSoftmaxFn.apply(chunk_logits, -1)
+    else:
+        chunk_logprobs = F.log_softmax(chunk_logits, dim=-1)
     return chunk_logprobs.gather(dim=-1, index=chunk_labels.unsqueeze(-1)).squeeze(-1)
 
 

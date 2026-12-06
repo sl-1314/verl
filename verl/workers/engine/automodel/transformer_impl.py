@@ -117,6 +117,12 @@ class AutomodelEngine(BaseEngine):
             else entropy_from_logits
         )
 
+    def _is_aligned_mode(self) -> bool:
+        return bool((self.engine_config.backend_config or {}).get("aligned_mode", False))
+
+    def _is_batch_invariant(self) -> bool:
+        return bool(getattr(self.engine_config, "batch_invariant", False) or self._is_aligned_mode())
+
     @property
     def is_param_offload_enabled(self) -> bool:
         return self._is_offload_param
@@ -154,13 +160,11 @@ class AutomodelEngine(BaseEngine):
 
     def _build_optimizer(self, module):
         """Build optimizer via Automodel's build_optimizer."""
-        from nemo_automodel.components.config.loader import ConfigNode
-        from nemo_automodel.recipes.llm.train_ft import build_optimizer as automodel_build_optimizer
+        from nemo_automodel.components.optim.optimizer import build_optimizer as automodel_build_optimizer
 
         config = self.optimizer_config
 
-        opt_dict = {
-            "_target_": f"{config.optimizer_impl}.{config.optimizer}",
+        opt_kwargs = {
             "lr": config.lr,
             "weight_decay": config.weight_decay,
             "eps": config.eps,
@@ -168,21 +172,21 @@ class AutomodelEngine(BaseEngine):
         }
 
         if config.master_weights:
-            opt_dict["master_weights"] = config.master_weights
+            opt_kwargs["master_weights"] = config.master_weights
         if config.store_param_remainders:
-            opt_dict["store_param_remainders"] = config.store_param_remainders
+            opt_kwargs["store_param_remainders"] = config.store_param_remainders
 
         _short_to_torch = {"bf16": "torch.bfloat16", "fp32": "torch.float32", "fp16": "torch.float16"}
         for attr in ("exp_avg_dtype", "exp_avg_sq_dtype", "master_weight_dtype"):
             val = getattr(config, attr, None)
             if val is not None:
-                opt_dict[attr] = _short_to_torch.get(val, val)
+                opt_kwargs[attr] = _short_to_torch.get(val, val)
 
         if config.override_optimizer_config:
-            opt_dict.update(config.override_optimizer_config)
+            opt_kwargs.update(config.override_optimizer_config)
 
-        cfg_opt = ConfigNode(opt_dict)
-        optimizers = automodel_build_optimizer(module, cfg_opt, self.distributed_config, self.device_mesh)
+        target = f"{config.optimizer_impl}.{config.optimizer}"
+        optimizers = automodel_build_optimizer(module, (target, opt_kwargs), device_mesh=self.device_mesh)
         assert len(optimizers) == 1, f"Expected 1 optimizer, got {len(optimizers)}"
         return optimizers[0]
 
@@ -421,8 +425,11 @@ class AutomodelEngine(BaseEngine):
     def get_per_tensor_param(self, **kwargs):
         load_automodel_model_to_gpu(self.module)
 
+        base_mod = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        adapter = getattr(base_mod, "state_dict_adapter", None)
         params = self.module.state_dict()
-        params = convert_weight_keys(params, getattr(self.module, "_fsdp_wrapped_module", self.module))
+        if adapter is None:
+            params = convert_weight_keys(params, base_mod)
 
         if self._is_offload_param:
             offload_automodel_model_to_cpu(self.module)
@@ -430,7 +437,21 @@ class AutomodelEngine(BaseEngine):
         def param_generator():
             for name, param in params.items():
                 unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                yield name, unsharded_tensor
+                if adapter is not None:
+                    if hasattr(adapter, "_table_native_key") and name == adapter._table_native_key:
+                        rps = adapter._rows_per_checkpoint_shard
+                        for s_idx in range(adapter.split_ngram_parts):
+                            yield (
+                                f"{adapter._table_hf_prefix}.shard_{s_idx}.weight",
+                                unsharded_tensor.narrow(0, s_idx * rps, rps),
+                            )
+                    else:
+                        for hf_name, hf_tensor in adapter.convert_single_tensor_to_hf(
+                            name, unsharded_tensor, exclude_key_regex=r".*_extra_state.*", quantization=False
+                        ):
+                            yield hf_name, hf_tensor
+                else:
+                    yield name, unsharded_tensor
 
         return param_generator(), None
 
@@ -522,13 +543,17 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 "position_ids": position_ids_rmpad,
             }
 
-            # For TE attention backend, pass cu_seqlens
+            # For TE attention backend or Automodel aligned_mode, pass cu_seqlens
             if self.engine_config.attn_implementation == "te":
                 cu_seqlens = input_ids.offsets().to(torch.int32)
                 max_seqlen = cu_seqlens.diff().max().item()
                 model_inputs["qkv_format"] = "thd"
                 model_inputs["cu_seqlens"] = cu_seqlens.unsqueeze(0)
                 model_inputs["max_seqlen"] = max_seqlen
+            elif self._is_aligned_mode():
+                cu_seqlens = input_ids.offsets().to(torch.int32)
+                model_inputs["qkv_format"] = "thd"
+                model_inputs["cu_seqlens"] = cu_seqlens
 
         else:
             if pad_mode == DatasetPadMode.NO_PADDING:
@@ -596,6 +621,8 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
         model_output = {}
         input_ids = micro_batch["input_ids"]
+        batch_invariant = self._is_batch_invariant()
+        sglang_bi = self._is_aligned_mode()
 
         if use_remove_padding:
             input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
@@ -609,29 +636,45 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
                 if isinstance(logits_rmpad, DTensor):
                     logits_rmpad = logits_rmpad.full_tensor()
-                logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
 
-                inplace_backward = True
-                if calculate_entropy:
-                    inplace_backward = False
-                log_probs = logprobs_from_logits(
-                    logits=logits_rmpad,
-                    labels=input_ids_rmpad_rolled,
-                    inplace_backward=inplace_backward,
-                )
+                inplace_backward = not calculate_entropy
+                if batch_invariant:
+                    log_probs = logprobs_from_logits(
+                        logits=logits_rmpad,
+                        labels=input_ids_rmpad_rolled,
+                        inplace_backward=inplace_backward,
+                        batch_invariant=True,
+                        temperature=temperature_rmpad,
+                        sglang_bi=sglang_bi,
+                    )
+                    if calculate_entropy:
+                        logits_scaled = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(
+                            logits_rmpad.dtype
+                        )
+                    else:
+                        logits_scaled = logits_rmpad
+                else:
+                    logits_scaled = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(
+                        logits_rmpad.dtype
+                    )
+                    log_probs = logprobs_from_logits(
+                        logits=logits_scaled,
+                        labels=input_ids_rmpad_rolled,
+                        inplace_backward=inplace_backward,
+                    )
 
                 if calculate_entropy:
                     if not self.engine_config.entropy_checkpointing:
                         if self.engine_config.entropy_from_logits_with_chunking:
                             entropy_rmpad = self.compute_entropy_from_logits(
-                                logits_rmpad,
+                                logits_scaled,
                                 chunk_size=self.engine_config.entropy_from_logits_chunk_size,
                             )
                         else:
-                            entropy_rmpad = self.compute_entropy_from_logits(logits_rmpad)
+                            entropy_rmpad = self.compute_entropy_from_logits(logits_scaled)
                     else:
                         entropy_rmpad = torch.utils.checkpoint.checkpoint(
-                            self.compute_entropy_from_logits, logits_rmpad
+                            self.compute_entropy_from_logits, logits_scaled
                         )
 
             if pad_mode == DatasetPadMode.NO_PADDING:
@@ -654,13 +697,17 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     logits = logits.full_tensor()
                 temperature = output_args["temperature"]
                 temperature = temperature.unsqueeze(-1).unsqueeze(-1)
-                logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
+                if not batch_invariant:
+                    logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
                 if calculate_entropy:
+                    logits_ent = (
+                        logits / temperature.clamp(min=1e-8).to(logits.dtype) if batch_invariant else logits
+                    )
                     if not self.engine_config.entropy_checkpointing:
-                        entropy = verl_F.entropy_from_logits(logits)
+                        entropy = verl_F.entropy_from_logits(logits_ent)
                     else:
-                        entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits)
+                        entropy = torch.utils.checkpoint.checkpoint(verl_F.entropy_from_logits, logits_ent)
 
                 if pad_mode == DatasetPadMode.NO_PADDING:
                     cu_seqlens = input_ids.offsets()
@@ -669,7 +716,17 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                     logits = torch.nested.narrow(logits, 1, starts, seq_lengths, layout=torch.jagged)
                     logits_rmpad = torch.cat([t for t in logits.unbind()])
                     input_ids_rmpad_rolled = output_args["input_ids_rmpad_rolled"]
-                    log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
+                    if batch_invariant:
+                        temp_rmpad = torch.repeat_interleave(temperature.reshape(-1), seq_lengths)
+                        log_probs = logprobs_from_logits(
+                            logits=logits_rmpad,
+                            labels=input_ids_rmpad_rolled,
+                            batch_invariant=True,
+                            temperature=temp_rmpad,
+                            sglang_bi=sglang_bi,
+                        )
+                    else:
+                        log_probs = logprobs_from_logits(logits=logits_rmpad, labels=input_ids_rmpad_rolled)
                     log_probs = torch.nested.nested_tensor_from_jagged(log_probs, cu_seqlens)
                     if calculate_entropy:
                         entropy = torch.nested.narrow(entropy, 1, starts, seq_lengths, layout=torch.jagged)
@@ -690,7 +747,12 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         micro_batch = micro_batch.to(get_device_id())
         model_inputs, output_args = self.prepare_model_inputs(micro_batch=micro_batch)
 
-        with torch.autocast(device_type=device_name, dtype=torch.bfloat16):
+        autocast_ctx = (
+            torch.autocast(device_type=device_name, enabled=False)
+            if self._is_aligned_mode()
+            else torch.autocast(device_type=device_name, dtype=torch.bfloat16)
+        )
+        with autocast_ctx:
             raw_output = self.module(
                 **model_inputs,
                 use_cache=False,

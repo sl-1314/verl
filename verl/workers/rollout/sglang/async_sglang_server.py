@@ -357,6 +357,9 @@ class SGLangHttpServer:
             "custom_weight_loader": custom_weight_loader or None,
             **engine_kwargs,
         }
+        if self.config.get("batch_invariant", False):
+            args.setdefault("enable_deterministic_inference", True)
+            args.setdefault("disable_radix_cache", True)
         # bf16 weight updates crash SGLang's default MoE runner on Blackwell (see default_moe_runner_backend)
         moe_runner_backend = default_moe_runner_backend(quantization_config, engine_kwargs, self.model_config.hf_config)
         if moe_runner_backend is not None:
