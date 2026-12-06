@@ -352,6 +352,8 @@ class RolloutConfig(BaseConfig):
 
     router_config_path: Optional[str] = None
 
+    batch_invariant: bool = False
+
     def __post_init__(self):
         """Validate the rollout config"""
         # Deprecation warning for mode field - only async mode is supported

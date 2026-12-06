@@ -357,6 +357,9 @@ trace:
 # When enabled (True), the rollout assume token in token out for generation
 skip_tokenizer_init: True
 
+# Whether to enable batch-invariant / deterministic inference in rollout engine (e.g. SGLang)
+batch_invariant: false
+
 # Whether to enable rollout routing replay for MoE models
 # When enabled (True), the rollout will record the routing decisions.
 enable_rollout_routing_replay: False

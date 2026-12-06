@@ -21,6 +21,7 @@ from verl.base_config import BaseConfig
 from verl.utils.profiler.config import ProfilerConfig
 
 from .engine import (
+    AutomodelEngineConfig,
     CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
@@ -39,6 +40,7 @@ __all__ = [
     "McoreActorConfig",
     "VeOmniActorConfig",
     "TorchTitanActorConfig",
+    "AutomodelActorConfig",
 ]
 
 
@@ -390,3 +392,18 @@ class TorchTitanActorConfig(ActorConfig):
         """Validate TorchTitan actor configuration parameters."""
         super().__post_init__()
         self.engine = self.torchtitan
+
+
+@dataclass
+class AutomodelActorConfig(ActorConfig):
+    """Configuration for Automodel (nemo_automodel) actor models."""
+
+    strategy: str = "automodel"
+    automodel: AutomodelEngineConfig = field(default_factory=AutomodelEngineConfig)
+    use_remove_padding: bool = True
+    use_rollout_log_probs: bool = False
+
+    def __post_init__(self):
+        """Validate Automodel actor configuration parameters."""
+        super().__post_init__()
+        self.engine = self.automodel

@@ -1,0 +1,37 @@
+# automodel ref config, inheriting from trainer/config/ref/ref.yaml
+defaults:
+  # automodel optimizer config
+  - ../optim@optim: automodel
+
+  # automodel engine config
+  - ../engine@automodel: automodel
+
+  - ref
+
+  # load the reference default config, then apply the fields in the current yaml
+  - _self_
+
+_target_: verl.workers.config.AutomodelActorConfig
+
+strategy: automodel
+
+use_remove_padding: ${oc.select:actor_rollout_ref.model.use_remove_padding,true}
+
+automodel:
+  seed: ${oc.select:actor_rollout_ref.actor.automodel.seed,42}
+  distributed_strategy: ${oc.select:actor_rollout_ref.actor.automodel.distributed_strategy,fsdp2}
+  tp_size: ${oc.select:actor_rollout_ref.actor.automodel.tp_size,1}
+  pp_size: ${oc.select:actor_rollout_ref.actor.automodel.pp_size,1}
+  cp_size: ${oc.select:actor_rollout_ref.actor.automodel.cp_size,1}
+  ep_size: ${oc.select:actor_rollout_ref.actor.automodel.ep_size,1}
+  dp_replicate_size: ${oc.select:actor_rollout_ref.actor.automodel.dp_replicate_size,1}
+  sequence_parallel: ${oc.select:actor_rollout_ref.actor.automodel.sequence_parallel,false}
+  model_dtype: ${oc.select:actor_rollout_ref.actor.automodel.model_dtype,fp32}
+  attn_implementation: ${oc.select:actor_rollout_ref.actor.automodel.attn_implementation,flash_attention_2}
+  backend_config: ${oc.select:actor_rollout_ref.actor.automodel.backend_config,{}}
+  batch_invariant: ${oc.select:actor_rollout_ref.actor.automodel.batch_invariant,false}
+  moe_config: ${oc.select:actor_rollout_ref.actor.automodel.moe_config,{}}
+  mp_param_dtype: ${oc.select:actor_rollout_ref.actor.automodel.mp_param_dtype,bf16}
+  mp_reduce_dtype: ${oc.select:actor_rollout_ref.actor.automodel.mp_reduce_dtype,fp32}
+  mp_output_dtype: ${oc.select:actor_rollout_ref.actor.automodel.mp_output_dtype,bf16}
+  forward_only: True

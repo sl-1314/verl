@@ -431,27 +431,58 @@ class AutomodelEngine(BaseEngine):
         if adapter is None:
             params = convert_weight_keys(params, base_mod)
 
-        if self._is_offload_param:
-            offload_automodel_model_to_cpu(self.module)
-
         def param_generator():
-            for name, param in params.items():
-                unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
-                if adapter is not None:
-                    if hasattr(adapter, "_table_native_key") and name == adapter._table_native_key:
+            try:
+                for name, param in params.items():
+                    if adapter is not None and hasattr(adapter, "_table_native_key") and name == adapter._table_native_key:
                         rps = adapter._rows_per_checkpoint_shard
-                        for s_idx in range(adapter.split_ngram_parts):
-                            yield (
-                                f"{adapter._table_hf_prefix}.shard_{s_idx}.weight",
-                                unsharded_tensor.narrow(0, s_idx * rps, rps),
+                        engram_tbl = getattr(adapter, "engram_table", None)
+                        owner_pg = getattr(engram_tbl, "process_group", None)
+                        owner_ws = int(getattr(engram_tbl, "owner_world_size", 1) or 1)
+                        local_tensor = param.to_local() if isinstance(param, DTensor) else param
+                        if owner_pg is not None and owner_ws > 1:
+                            first_local, _ = adapter._local_checkpoint_shard_range()
+                            shards_per_owner = adapter.split_ngram_parts // owner_ws
+                            cols = local_tensor.shape[1]
+                            bcast_device = (
+                                get_device_id() if local_tensor.device.type == "cpu" else local_tensor.device
                             )
-                    else:
+                            for s_idx in range(adapter.split_ngram_parts):
+                                owner_local_rank = s_idx // shards_per_owner
+                                src_global_rank = torch.distributed.get_global_rank(owner_pg, owner_local_rank)
+                                if torch.distributed.get_rank() == src_global_rank:
+                                    local_idx = s_idx - first_local
+                                    buf = (
+                                        local_tensor.narrow(0, local_idx * rps, rps)
+                                        .to(device=bcast_device, non_blocking=False)
+                                        .contiguous()
+                                    )
+                                else:
+                                    buf = torch.empty(
+                                        (rps, cols), dtype=local_tensor.dtype, device=bcast_device
+                                    )
+                                torch.distributed.broadcast(buf, src=src_global_rank, group=owner_pg)
+                                yield f"{adapter._table_hf_prefix}.shard_{s_idx}.weight", buf
+                        else:
+                            full_tbl = param.full_tensor() if isinstance(param, DTensor) else param
+                            for s_idx in range(adapter.split_ngram_parts):
+                                yield (
+                                    f"{adapter._table_hf_prefix}.shard_{s_idx}.weight",
+                                    full_tbl.narrow(0, s_idx * rps, rps),
+                                )
+                        continue
+
+                    unsharded_tensor = param.full_tensor() if isinstance(param, DTensor) else param
+                    if adapter is not None:
                         for hf_name, hf_tensor in adapter.convert_single_tensor_to_hf(
                             name, unsharded_tensor, exclude_key_regex=r".*_extra_state.*", quantization=False
                         ):
                             yield hf_name, hf_tensor
-                else:
-                    yield name, unsharded_tensor
+                    else:
+                        yield name, unsharded_tensor
+            finally:
+                if self._is_offload_param:
+                    offload_automodel_model_to_cpu(self.module)
 
         return param_generator(), None
 

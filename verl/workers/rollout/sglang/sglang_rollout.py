@@ -199,10 +199,25 @@ class ServerAdapter(BaseRollout):
             f"server={host}:{server_port}, actor={actor_name}"
         )
 
+        if self._pd_role == "prefill":
+            engine_tp_size = self.config.tensor_model_parallel_size
+        elif self._pd_role == "decode":
+            disagg = self.config.disaggregation
+            engine_tp_size = (
+                disagg.decode_tensor_model_parallel_size
+                if disagg.decode_tensor_model_parallel_size is not None
+                else self.config.tensor_model_parallel_size
+            )
+        else:
+            engine_tp_size = int(self.device_mesh["infer_tp"].size())
+        engine_pp_size = int(self.device_mesh["infer_pp"].size())
+
         self._engine = AsyncHttpServerAdapter(
             model_path=self.model_config.local_path,
             host=host,
             port=server_port,
+            tp_size=engine_tp_size,
+            pp_size=engine_pp_size,
             launch_server=False,
             trust_remote_code=self.model_config.trust_remote_code,
             **timeout_kwargs,
@@ -320,6 +335,10 @@ class ServerAdapter(BaseRollout):
                 load_format = None
                 if use_quantized_refit:
                     load_format = LOADER_FQN
+                if self._engine is not None and self._is_server_tp_leader():
+                    if not getattr(self, "_weight_update_session_open", False):
+                        await self._engine.begin_weight_update()
+                        self._weight_update_session_open = True
                 await sgl_update_weights(
                     engine=self._engine,
                     params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
@@ -335,6 +354,9 @@ class ServerAdapter(BaseRollout):
                     device_mesh=self.device_mesh,
                     load_format=LOADER_FQN,
                 )
+            if self._engine is not None and self._is_server_tp_leader() and getattr(self, "_weight_update_session_open", False):
+                await self._engine.end_weight_update()
+                self._weight_update_session_open = False
 
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()

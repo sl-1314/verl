@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -761,12 +762,24 @@ class AgentLoopWorker:
         # Do not forward it to concrete agent loops, which may reject unknown kwargs.
         per_sample_do_sample = batch.non_tensor_batch.get("__do_sample__")
         tasks = []
+        use_deterministic_seed = (
+            config.get("name") == "sglang"
+            and config.get("batch_invariant", False)
+            and "sampling_seed" not in sampling_params
+        )
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
             kwargs = {k: v[i] for k, v in batch.non_tensor_batch.items() if k != "__do_sample__"}
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
+            if use_deterministic_seed and sample_sampling_params.get("temperature", 0) > 0:
+                info = trajectory_info[i]
+                seed_bytes = hashlib.blake2b(
+                    f"{info['step']}:{info['sample_index']}:{info['rollout_n']}:{i}".encode("utf-8"),
+                    digest_size=8,
+                ).digest()
+                sample_sampling_params["sampling_seed"] = int.from_bytes(seed_bytes, "little") & ((1 << 63) - 1)
             tasks.append(
                 asyncio.create_task(
                     self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)

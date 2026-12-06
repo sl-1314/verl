@@ -21,6 +21,7 @@ from verl.base_config import BaseConfig
 from verl.utils.profiler import ProfilerConfig
 
 from .engine import (
+    AutomodelEngineConfig,
     CheckpointConfig,
     FSDPEngineConfig,
     McoreEngineConfig,
@@ -37,6 +38,7 @@ __all__ = [
     "TorchTitanCriticConfig",
     "FSDPCriticModelCfg",
     "VeOmniCriticConfig",
+    "AutomodelCriticConfig",
 ]
 
 
@@ -247,6 +249,19 @@ class TorchTitanCriticConfig(CriticConfig):
         """Validate TorchTitan critic configuration parameters."""
         super().__post_init__()
         self.engine = self.torchtitan
+
+
+@dataclass
+class AutomodelCriticConfig(CriticConfig):
+    """Configuration for Automodel-based critic model training."""
+
+    strategy: str = "automodel"
+    automodel: AutomodelEngineConfig = field(default_factory=AutomodelEngineConfig)
+
+    def __post_init__(self):
+        """Validate Automodel critic configuration parameters."""
+        super().__post_init__()
+        self.engine = self.automodel
 
 
 @dataclass

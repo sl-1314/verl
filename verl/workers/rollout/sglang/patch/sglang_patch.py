@@ -81,6 +81,11 @@ def _set_envs_and_config(server_args) -> None:
 def apply_sglang_envs_patch() -> None:
     """Replace ``sglang.srt.entrypoints.engine._set_envs_and_config`` (sglang#6723)."""
     import sglang.srt.entrypoints.engine
+    import sglang.srt.utils as sgl_utils
+
+    if not hasattr(sgl_utils, "set_prometheus_multiproc_dir"):
+        # Modern SGLang already guards signal registration with threading.main_thread().
+        return
 
     sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
 

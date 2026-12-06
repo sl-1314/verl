@@ -134,6 +134,13 @@ class StreamingDataloader:
         self.train_dataset_size: int | None = None
         self.steps_per_epoch: int | None = None
 
+        if tokenizer is None:
+            from verl.utils.misc.config import omega_conf_to_dataclass
+
+            model_config = omega_conf_to_dataclass(config.actor_rollout_ref.model)
+            tokenizer = model_config.tokenizer
+            processor = model_config.processor
+
         self._build_train_dataloader(tokenizer, processor)
 
         self.agent_loop_manager = None

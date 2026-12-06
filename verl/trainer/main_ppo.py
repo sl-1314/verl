@@ -145,8 +145,8 @@ class TaskRunnerV1:
             )
         ).remote(
             config=self.config,
-            tokenizer=self.trainer.tokenizer,
-            processor=self.trainer.processor,
+            tokenizer=None if self.config.actor_rollout_ref.model.get("trust_remote_code", False) else self.trainer.tokenizer,
+            processor=None if self.config.actor_rollout_ref.model.get("trust_remote_code", False) else self.trainer.processor,
             filter_groups_metric=self.trainer.filter_groups_metric,
         )
 

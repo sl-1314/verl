@@ -117,19 +117,26 @@ def export_batch_invariant_env():
 
 
 def batch_invariant_requested(config) -> bool:
-    """Whether any FSDP engine in the resolved config sets ``batch_invariant``.
-
-    The flag lives on the shared FSDP engine schema, so the critic and the ref expose it too; every
-    worker that installs the overrides needs the cuBLAS env exported before it starts.
-    """
+    """Whether any engine or rollout in the resolved config enables batch invariance."""
     engine_configs = (
         config.actor_rollout_ref.actor.get("fsdp_config"),
         config.actor_rollout_ref.ref.get("fsdp_config"),
         config.critic.get("fsdp"),
+        config.actor_rollout_ref.actor.get("automodel"),
+        config.actor_rollout_ref.ref.get("automodel"),
+        config.critic.get("automodel"),
     )
-    return any(
-        engine_config is not None and engine_config.get("batch_invariant", False) for engine_config in engine_configs
-    )
+    if any(
+        engine_config is not None
+        and (
+            engine_config.get("batch_invariant", False)
+            or (engine_config.get("backend_config") or {}).get("aligned_mode", False)
+        )
+        for engine_config in engine_configs
+    ):
+        return True
+    rollout_cfg = config.actor_rollout_ref.get("rollout")
+    return bool(rollout_cfg is not None and rollout_cfg.get("batch_invariant", False))
 
 
 PPO_RAY_RUNTIME_ENV = {

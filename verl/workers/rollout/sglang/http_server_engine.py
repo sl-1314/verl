@@ -268,6 +268,14 @@ class HttpServerAdapter(EngineBase):
             self.process: multiprocessing.Process = launch_server_process(
                 self.server_args, self.timeout, self.max_start_wait_time, first_rank_in_node
             )
+        else:
+            from sglang.srt.runtime_context import get_context, get_parallel
+
+            if not get_context().is_config_namespace_published("parallel"):
+                get_parallel().override_permanently(
+                    tp_size=self.server_args.tp_size,
+                    pp_size=self.server_args.pp_size,
+                )
 
         if self.node_rank == 0 and self.router_ip and self.router_port:
             self._register_with_router()
@@ -324,13 +332,15 @@ class HttpServerAdapter(EngineBase):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        admin_key = getattr(self.server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or "verl-sglang-admin-key"
+        headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
 
         for attempt in range(self.max_attempts):
             try:
                 if method.upper() == "GET":
-                    response = requests.get(url, timeout=self.timeout)
+                    response = requests.get(url, headers=headers, timeout=self.timeout)
                 else:
-                    response = requests.post(url, json=payload or {}, timeout=self.timeout)
+                    response = requests.post(url, json=payload or {}, headers=headers, timeout=self.timeout)
 
                 response.raise_for_status()
                 return _read_response(response)
@@ -351,6 +361,29 @@ class HttpServerAdapter(EngineBase):
                 time.sleep(self.retry_delay * (2**attempt))
 
         raise RuntimeError(f"Failed to complete request to {endpoint} after {self.max_attempts} attempts")
+
+    def serialize_tensors_per_rank(self, tensors, load_format: Optional[str] = None) -> list[bytes]:
+        """Serialize named_tensors once per engine rank (tp_size * pp_size)."""
+        from sglang.srt.utils import MultiprocessingSerializer
+
+        if load_format == "flattened_bucket":
+            from sglang.srt.model_executor.model_runner_components.weight_updater import (
+                normalize_serialized_named_tensor_payloads,
+            )
+
+            return normalize_serialized_named_tensor_payloads(tensors)
+        return [
+            MultiprocessingSerializer.serialize(tensors)
+            for _ in range(self.server_args.tp_size * self.server_args.pp_size)
+        ]
+
+    def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        """Open a weight-update session on the SGLang HTTP server."""
+        return self._make_request("begin_weight_update", {"selector": selector})
+
+    def end_weight_update(self) -> dict[str, Any]:
+        """Close the weight-update session on the SGLang HTTP server."""
+        return self._make_request("end_weight_update", {})
 
     def update_weights_from_tensor(self, req: UpdateWeightsFromTensorReqInput) -> dict[str, Any]:
         """Update model weights from tensor data.
@@ -521,11 +554,20 @@ class HttpServerAdapter(EngineBase):
         if self.node_rank != 0:
             return {}
 
+        admin_key = (
+            getattr(self.server_args, "admin_api_key", None)
+            or os.environ.get("SGLANG_ADMIN_API_KEY")
+            or "verl-sglang-admin-key"
+        )
+        headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
+
         # Use retry logic with limited attempts to avoid infinite loops
         for attempt in range(self.max_attempts * 2):  # Allow more retries for cache flush
             try:
                 response = requests.get(
-                    f"http://{self.server_args.host}:{self.server_args.port}/flush_cache", timeout=self.timeout
+                    f"http://{self.server_args.host}:{self.server_args.port}/flush_cache",
+                    headers=headers,
+                    timeout=self.timeout,
                 )
                 if response.status_code == 200:
                     return _read_response(response)
@@ -692,12 +734,14 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             return {}
 
         url = f"http://{self.server_args.host}:{self.server_args.port}/{endpoint}"
+        admin_key = getattr(self.server_args, "admin_api_key", None) or os.environ.get("SGLANG_ADMIN_API_KEY") or "verl-sglang-admin-key"
+        headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
 
         for attempt in range(self.max_attempts):
             try:
                 async with self._get_session() as session:
                     if method.upper() == "GET":
-                        async with session.get(url, timeout=timeout) as response:
+                        async with session.get(url, headers=headers, timeout=timeout) as response:
                             # Read the body here: it is gone once this block exits, and
                             # ClientResponseError does not carry it.
                             if response.status >= 400:
@@ -705,7 +749,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                                 response.raise_for_status()
                             return await _read_async_response(response)
                     else:
-                        async with session.post(url, json=payload or {}, timeout=timeout) as response:
+                        async with session.post(url, json=payload or {}, headers=headers, timeout=timeout) as response:
                             if response.status >= 400:
                                 _log_error_body(endpoint, response.status, await response.text())
                                 response.raise_for_status()
@@ -754,6 +798,14 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
             Dict[str, Any]: Server response indicating memory resume status
         """
         return await self._make_async_request("resume_memory_occupation", {"tags": tags})
+
+    async def begin_weight_update(self, selector: str = "all") -> dict[str, Any]:
+        """Open a weight-update session on the SGLang HTTP server asynchronously."""
+        return await self._make_async_request("begin_weight_update", {"selector": selector})
+
+    async def end_weight_update(self) -> dict[str, Any]:
+        """Close the weight-update session on the SGLang HTTP server asynchronously."""
+        return await self._make_async_request("end_weight_update", {})
 
     async def update_weights_from_tensor(
         self,
@@ -829,12 +881,19 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         if self.node_rank != 0:
             return {}
 
+        admin_key = (
+            getattr(self.server_args, "admin_api_key", None)
+            or os.environ.get("SGLANG_ADMIN_API_KEY")
+            or "verl-sglang-admin-key"
+        )
+        headers = {"Authorization": f"Bearer {admin_key}"} if admin_key else {}
+
         # Use retry logic with limited attempts to avoid infinite loops
         for attempt in range(self.max_attempts * 4):  # Allow more retries for cache flush
             try:
                 async with self._get_session() as session:
                     url = f"http://{self.server_args.host}:{self.server_args.port}/flush_cache"
-                    async with session.get(url) as response:
+                    async with session.get(url, headers=headers) as response:
                         if response.status == 200:
                             return await _read_async_response(response)
             except Exception as e:

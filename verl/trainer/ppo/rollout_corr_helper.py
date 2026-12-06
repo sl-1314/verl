@@ -1004,6 +1004,14 @@ def compute_offpolicy_metrics(
         # This is the standard KL divergence: E[log(π_rollout) - log(π_training)]
         # Positive value means rollout policy is more confident than training policy
         metrics["kl"] = verl_F.masked_mean(rollout_log_prob - old_log_prob, response_mask).detach().item()
+        valid_bool = response_mask.bool()
+        valid_old = old_log_prob[valid_bool].to(torch.float32)
+        valid_rollout = rollout_log_prob[valid_bool].to(torch.float32)
+        metrics["tok_max_abs_diff"] = float((valid_old - valid_rollout).abs().max().item()) if valid_old.numel() else 0.0
+        metrics["tok_bitwise_mismatch_count"] = int(
+            (valid_old.view(torch.int32) != valid_rollout.view(torch.int32)).sum().item()
+        )
+        metrics["tok_valid_count"] = int(valid_old.numel())
 
         # 2b. k3_kl: K3 estimator for KL(π_rollout || π_training)
         # More stable for small KL values using: E[exp(log_ratio) - log_ratio - 1]

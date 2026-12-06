@@ -16,6 +16,7 @@
 """TransferQueue adapter for AgentLoopManager and AgentLoopWorker"""
 
 import asyncio
+import hashlib
 import logging
 import os
 from typing import Any
@@ -168,13 +169,26 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 apply_greedy_sampling_params(run_sampling_params)
 
             tasks = []
+            use_deterministic_seed = (
+                config.get("name") == "sglang"
+                and config.get("batch_invariant", False)
+                and run_sampling_params.get("temperature", 0) > 0
+                and "sampling_seed" not in run_sampling_params
+            )
+            step_val = trajectory.get("step", 0)
             for i in range(n):
+                session_sampling_params = dict(run_sampling_params)
+                if use_deterministic_seed:
+                    seed_bytes = hashlib.blake2b(
+                        f"{step_val}:{uid}:{i}".encode("utf-8"), digest_size=8
+                    ).digest()
+                    session_sampling_params["sampling_seed"] = int.from_bytes(seed_bytes, "little") & ((1 << 63) - 1)
                 task = asyncio.create_task(
                     self._run_session(
                         uid=uid,
                         session_id=i,
                         partition_id=partition_id,
-                        sampling_params=run_sampling_params,
+                        sampling_params=session_sampling_params,
                         trajectory=trajectory,
                         trace=trace,
                         prompt=prompt,
