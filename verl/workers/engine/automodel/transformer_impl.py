@@ -361,13 +361,14 @@ class AutomodelEngine(BaseEngine):
             raise ValueError(f"Invalid device type: {device}")
 
     def _build_checkpointer(self):
+        save_contents = getattr(self.checkpoint_config, "save_contents", None) or []
         ckpt_config = CheckpointingConfig(
             enabled=True,
             checkpoint_dir="checkpoints/",
             model_save_format="safetensors",
             model_cache_dir=HF_HUB_CACHE,
             model_repo_id=self.model_config.path,
-            save_consolidated=True,
+            save_consolidated=("hf_model" in save_contents),
             is_peft=False,
         )
         self.checkpointer = Checkpointer(
