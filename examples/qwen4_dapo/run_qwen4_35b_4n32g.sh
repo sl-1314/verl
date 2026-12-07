@@ -57,6 +57,8 @@ if [[ "${ROUTER_REPLAY_MODE}" == "R3" ]]; then
 fi
 GATE_PRECISION="${GATE_PRECISION:-float32}"
 AUX_LOSS_COEFF="${AUX_LOSS_COEFF:-null}"
+KV_FP4_QUANT="${KV_FP4_QUANT:-false}"
+SGLANG_DISABLE_KV_FP4="${SGLANG_DISABLE_KV_FP4:-false}"
 EXP_NAME="${EXP_NAME:-qwen4_cp${CP_SIZE}_ep${EP_SIZE}_dpr${DP_REPLICATE}_${ATTN_BACKEND}_${DISPATCHER}}"
 PROJECT_NAME="${PROJECT_NAME:-qwen4_35b_dapo}"
 CKPT_DIR="${CKPT_DIR:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen4_dapo/checkpoints/${EXP_NAME}}"
@@ -105,6 +107,7 @@ CMD=(
   actor_rollout_ref.actor.automodel.backend_config.rope_fusion=false
   "actor_rollout_ref.actor.automodel.backend_config.gate_precision=${GATE_PRECISION}"
   "actor_rollout_ref.actor.automodel.moe_overrides.aux_loss_coeff=${AUX_LOSS_COEFF}"
+  "actor_rollout_ref.actor.automodel.kv_fp4_quant=${KV_FP4_QUANT}"
   actor_rollout_ref.actor.automodel.backend_config.enable_hf_state_dict_adapter=true
   actor_rollout_ref.actor.optim.lr=1e-6
   actor_rollout_ref.actor.optim.lr_warmup_steps=0
@@ -139,6 +142,7 @@ CMD=(
   "+actor_rollout_ref.rollout.engine_kwargs.sglang.chunked_prefill_size=${ROLLOUT_CHUNK}"
   "+actor_rollout_ref.rollout.engine_kwargs.sglang.max_running_requests=${ROLLOUT_MAX_REQS}"
   +actor_rollout_ref.rollout.engine_kwargs.sglang.watchdog_timeout=1800
+  "+actor_rollout_ref.rollout.engine_kwargs.sglang.disable_qwen4_kv_fp4_quant=${SGLANG_DISABLE_KV_FP4}"
   algorithm.adv_estimator=grpo
   algorithm.use_kl_in_reward=false
   "algorithm.filter_groups.enable=${FILTER_GROUPS}"

@@ -131,6 +131,33 @@ def _extract_prompt_logprobs_sglang(
     result_dict["prompt_logprobs"] = prompt_logprobs_ls
 
 
+def _apply_qwen4_sglang_runtime_patches() -> None:
+    """Apply runtime patches inside each spawned SGLang scheduler process."""
+    if os.environ.get("SGLANG_QWEN4_DISABLE_KV_FP4_QUANT", "").lower() in ("1", "true", "yes"):
+        try:
+            import sglang.srt.models.qwen4_exp as _qwen4_exp
+
+            _qwen4_exp._kv_fp4_round_trip = lambda x, head_dim: x
+            if hasattr(_qwen4_exp, "Qwen4ExpAttention") and not getattr(
+                _qwen4_exp.Qwen4ExpAttention, "_verl_kv_fp4_disabled_patch", False
+            ):
+                _orig_init = _qwen4_exp.Qwen4ExpAttention.__init__
+
+                def _patched_init(self, *args, **kwargs):
+                    _orig_init(self, *args, **kwargs)
+                    self.kv_fp4_quant = False
+
+                _qwen4_exp.Qwen4ExpAttention.__init__ = _patched_init
+                _qwen4_exp.Qwen4ExpAttention._verl_kv_fp4_disabled_patch = True
+        except Exception as exc:
+            logger.warning(f"Failed to patch qwen4_exp kv_fp4_quant=False: {exc}")
+
+
+def _run_scheduler_process_with_patches(*args, **kwargs):
+    _apply_qwen4_sglang_runtime_patches()
+    return sglang.srt.entrypoints.engine.run_scheduler_process(*args, **kwargs)
+
+
 class SGLangHttpServer:
     """SGLang http server in single node, this is equivalent to launch server with command line:
     ```
@@ -297,6 +324,8 @@ class SGLangHttpServer:
                 self._master_port = master_port
 
         engine_kwargs = self.config.get("engine_kwargs", {}).get("sglang", {}) or {}
+        if bool(engine_kwargs.pop("disable_qwen4_kv_fp4_quant", False)):
+            os.environ["SGLANG_QWEN4_DISABLE_KV_FP4_QUANT"] = "1"
         attention_backend = engine_kwargs.pop("attention_backend", None)
         mm_attention_backend = engine_kwargs.pop("mm_attention_backend", None)
         # Delta checkpoint engines apply sparse weight updates in place through SGLang's
@@ -463,7 +492,7 @@ class SGLangHttpServer:
         self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = Engine._launch_subprocesses(
             server_args=server_args,
             init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
-            run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
+            run_scheduler_process_func=_run_scheduler_process_with_patches,
             run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
         )
 

@@ -225,9 +225,12 @@ def build_automodel_model(
         kwargs["force_hf"] = True
 
     if engine_config.backend_config and not kwargs.get("force_hf", False):
+        from dataclasses import fields as _dc_fields
         from nemo_automodel.components.models.common.utils import BackendConfig
 
         backend_kwargs = dict(engine_config.backend_config)
+        if any(f.name == "kv_fp4_quant" for f in _dc_fields(BackendConfig)):
+            backend_kwargs.setdefault("kv_fp4_quant", bool(getattr(engine_config, "kv_fp4_quant", False)))
         kwargs["backend"] = BackendConfig(**backend_kwargs)
 
     if not kwargs.get("force_hf", False):
@@ -279,7 +282,40 @@ def build_automodel_model(
         **kwargs,
     )
 
+    if bool(getattr(engine_config, "kv_fp4_quant", False)) and not kwargs.get("force_hf", False):
+        _ensure_automodel_kv_fp4_quant(model)
+
     return model
+
+
+def _ensure_automodel_kv_fp4_quant(model) -> None:
+    """Enable FP4 compressed-KV fake-quant on Qwen4 QSA layers (native or runtime fallback)."""
+    qsa_modules = [
+        mod
+        for mod in model.modules()
+        if type(mod).__name__ == "Qwen3_8_FlashNextQSAAttention"
+    ]
+    if not qsa_modules:
+        return
+    if all(hasattr(mod, "kv_fp4_quant") for mod in qsa_modules):
+        for mod in qsa_modules:
+            mod.kv_fp4_quant = True
+        return
+
+    # Fallback for prebuilt images whose Automodel predates native BackendConfig.kv_fp4_quant
+    from nemo_automodel.components.models.qwen3_8_flash_next import layers as _qwen4_layers
+    from verl.workers.engine.automodel.fp4_fake_quant import fake_quant_compressed_kv
+
+    if not getattr(_qwen4_layers, "_verl_kv_fp4_patched", False):
+        _orig_qsa_gqa_attention = _qwen4_layers.qsa_gqa_attention
+
+        def _wrapped_qsa_gqa_attention(query, key, value, *args, **kwargs):
+            key = fake_quant_compressed_kv(key)
+            value = fake_quant_compressed_kv(value)
+            return _orig_qsa_gqa_attention(query, key, value, *args, **kwargs)
+
+        _qwen4_layers.qsa_gqa_attention = _wrapped_qsa_gqa_attention
+        _qwen4_layers._verl_kv_fp4_patched = True
 
 
 @torch.no_grad()

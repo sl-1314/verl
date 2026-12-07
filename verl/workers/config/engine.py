@@ -742,6 +742,7 @@ class AutomodelEngineConfig(EngineConfig):
     # Model settings
     activation_checkpointing: bool = False
     enable_fp8: bool = False
+    kv_fp4_quant: bool = False
     enable_compile: bool = False
     language_model_only: bool = True
     freeze_ple_embeddings: bool = True
