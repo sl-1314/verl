@@ -494,7 +494,8 @@ class AutomodelEngine(BaseEngine):
             load_automodel_optimizer(self.optimizer, get_device_id())
 
         if "model" in save_contents or "hf_model" in save_contents:
-            self.checkpointer.save_model(self.module, local_path)
+            tokenizer = getattr(self.model_config, "tokenizer", None) if "hf_model" in save_contents else None
+            self.checkpointer.save_model(self.module, local_path, tokenizer=tokenizer)
 
         if "optimizer" in save_contents and self.optimizer is not None:
             scheduler_list = [self.lr_scheduler] if self.lr_scheduler is not None else None
