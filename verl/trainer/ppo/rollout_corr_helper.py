@@ -1013,6 +1013,53 @@ def compute_offpolicy_metrics(
         )
         metrics["tok_valid_count"] = int(valid_old.numel())
 
+        import json as _json
+        import os as _os
+
+        _diag_path = _os.environ.get("VERL_DIAG_MISMATCH_PATH")
+        if _diag_path and metrics["tok_bitwise_mismatch_count"] > 0:
+            _old_f32 = old_log_prob.to(torch.float32)
+            _roll_f32 = rollout_log_prob.to(torch.float32)
+            _mis_mask = (_old_f32.view(torch.int32) != _roll_f32.view(torch.int32)) & valid_bool
+            _abs_diff = (_old_f32 - _roll_f32).abs()
+            _rows = []
+            for _bi in range(valid_bool.shape[0]):
+                _vb = valid_bool[_bi]
+                _nm = int(_mis_mask[_bi].sum().item())
+                if _nm > 0:
+                    _v_idx = _vb.nonzero(as_tuple=False).squeeze(-1)
+                    _d_idx = _mis_mask[_bi][_v_idx].nonzero(as_tuple=False).squeeze(-1)
+                    _rows.append(
+                        {
+                            "batch_idx": _bi,
+                            "resp_len": int(_vb.sum().item()),
+                            "n_mismatch": _nm,
+                            "first_rel_pos": int(_d_idx[0].item()),
+                            "last_rel_pos": int(_d_idx[-1].item()),
+                            "max_abs_diff": float(_abs_diff[_bi][_vb].max().item()),
+                            "sample_diffs": [
+                                [
+                                    int(_p),
+                                    float(_roll_f32[_bi][_v_idx[_p]].item()),
+                                    float(_old_f32[_bi][_v_idx[_p]].item()),
+                                ]
+                                for _p in _d_idx[:5].tolist()
+                            ],
+                        }
+                    )
+            _os.makedirs(_os.path.dirname(_diag_path) or ".", exist_ok=True)
+            with open(_diag_path, "w") as _df:
+                _json.dump(
+                    {
+                        "batch_size": int(valid_bool.shape[0]),
+                        "total_valid": metrics["tok_valid_count"],
+                        "total_mismatch": metrics["tok_bitwise_mismatch_count"],
+                        "mismatched_seqs": _rows,
+                    },
+                    _df,
+                    indent=2,
+                )
+
         # 2b. k3_kl: K3 estimator for KL(π_rollout || π_training)
         # More stable for small KL values using: E[exp(log_ratio) - log_ratio - 1]
         # Formula: KL ≈ E[r - log(r) - 1] where r = π_training/π_rollout
