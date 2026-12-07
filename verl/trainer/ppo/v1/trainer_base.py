@@ -1733,6 +1733,38 @@ class PPOTrainer(ABC):
         if rollout_correction:
             data, is_metrics = compute_rollout_correction_and_add_to_batch(data, rollout_corr_config)
             metrics.update(is_metrics)
+            _diag_path = os.environ.get("VERL_DIAG_MISMATCH_PATH")
+            if _diag_path and is_metrics.get("rollout_corr/tok_bitwise_mismatch_count", 0) > 0:
+                _old = data.batch["old_log_probs"].to(torch.float32)
+                _roll = data.batch["rollout_log_probs"].to(torch.float32)
+                _rmask = data.batch["response_mask"].bool()
+                _mis = ((_old.view(torch.int32) != _roll.view(torch.int32)) & _rmask).any(dim=-1)
+                _idxs = _mis.nonzero(as_tuple=False).squeeze(-1).tolist()
+                torch.save(
+                    {
+                        "mismatched_indices": _idxs,
+                        "keys": list(data.batch.keys()),
+                        "rows": {
+                            k: (
+                                data.batch[k][_idxs].detach().cpu()
+                                if torch.is_tensor(data.batch[k])
+                                else data.batch[k]
+                            )
+                            for k in (
+                                "prompts",
+                                "responses",
+                                "input_ids",
+                                "attention_mask",
+                                "position_ids",
+                                "response_mask",
+                                "old_log_probs",
+                                "rollout_log_probs",
+                            )
+                            if k in data.batch
+                        },
+                    },
+                    _diag_path + ".pt",
+                )
 
         # 3. compute advantages
         data = compute_advantage_for_multi_trajectories(
