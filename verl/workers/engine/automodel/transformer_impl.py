@@ -225,6 +225,8 @@ class AutomodelEngine(BaseEngine):
         return scheduler
 
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
+        cp_size = int(getattr(self.engine_config, "cp_size", 1) or 1)
+        tu.assign_non_tensor(data, sp_size=cp_size)
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
         torch.distributed.all_reduce(
             batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
