@@ -288,8 +288,8 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
         for param in param_group["params"]:
             state = optimizer.state[param]
             for key, value in state.items():
-                if isinstance(value, torch.Tensor):
-                    state[key] = value.to("cpu", non_blocking=True)
+                if isinstance(value, torch.Tensor) and value.device.type != "cpu":
+                    state[key] = value.to("cpu", non_blocking=False)
     if empty_cache:
         get_torch_device().synchronize()
         get_torch_device().empty_cache()
