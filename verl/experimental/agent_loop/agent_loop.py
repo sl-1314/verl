@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import hashlib
 import logging
 import os
 import random
@@ -760,6 +761,12 @@ class AgentLoopWorker:
         # NOTE: __do_sample__ is an internal per-sample override used by REMAX combined rollout.
         # Do not forward it to concrete agent loops, which may reject unknown kwargs.
         per_sample_do_sample = batch.non_tensor_batch.get("__do_sample__")
+        use_det_sglang_seed = (
+            config.name == "sglang"
+            and bool((config.get("engine_kwargs", {}) or {}).get("sglang", {}).get("enable_deterministic_inference", False))
+        )
+        base_seed = config.get("seed", 42)
+        global_steps = batch.meta_info.get("global_steps", -1)
         tasks = []
         for i in range(len(batch)):
             trace_this_sample = i in traced_indices
@@ -767,6 +774,16 @@ class AgentLoopWorker:
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
+            if (
+                use_det_sglang_seed
+                and sample_sampling_params.get("temperature", 0) > 0
+                and "sampling_seed" not in sample_sampling_params
+            ):
+                uid_val = kwargs.get("uid", index[i])
+                digest = hashlib.blake2b(
+                    f"{base_seed}:{global_steps}:{uid_val}:{i}".encode("utf-8"), digest_size=8
+                ).digest()
+                sample_sampling_params["sampling_seed"] = int.from_bytes(digest, "little") & ((1 << 63) - 1)
             tasks.append(
                 asyncio.create_task(
                     self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)

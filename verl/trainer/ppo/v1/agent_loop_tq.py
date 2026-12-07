@@ -16,6 +16,7 @@
 """TransferQueue adapter for AgentLoopManager and AgentLoopWorker"""
 
 import asyncio
+import hashlib
 import logging
 import os
 from typing import Any
@@ -36,6 +37,11 @@ from verl.utils.tensordict_utils import list_of_dict_to_tensordict
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
+
+
+def _derive_sglang_sampling_seed(base_seed: Any, global_steps: Any, uid: Any, session_id: int) -> int:
+    digest = hashlib.blake2b(f"{base_seed}:{global_steps}:{uid}:{session_id}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little") & ((1 << 63) - 1)
 
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
@@ -124,11 +130,25 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             if not trajectory["validate"] and not do_sample:
                 apply_greedy_sampling_params(run_sampling_params)
 
+            use_det_sglang_seed = (
+                config.name == "sglang"
+                and bool((config.get("engine_kwargs", {}) or {}).get("sglang", {}).get("enable_deterministic_inference", False))
+                and run_sampling_params.get("temperature", 0) > 0
+                and "sampling_seed" not in run_sampling_params
+            )
+            base_seed = config.get("seed", 42)
+            global_steps = trajectory.get("global_steps", 0)
+
             tasks = []
             for i in range(n):
+                session_sampling_params = dict(run_sampling_params)
+                if use_det_sglang_seed:
+                    session_sampling_params["sampling_seed"] = _derive_sglang_sampling_seed(
+                        base_seed, global_steps, uid, i
+                    )
                 task = asyncio.create_task(
                     self._run_agent_loop(
-                        run_sampling_params, trajectory=trajectory, trace=trace, session_id=i, **prompt
+                        session_sampling_params, trajectory=trajectory, trace=trace, session_id=i, **prompt
                     )
                 )
                 tasks.append(task)
