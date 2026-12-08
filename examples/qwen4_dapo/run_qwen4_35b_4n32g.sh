@@ -32,7 +32,16 @@ if [[ "${EP_SIZE}" == "1" ]]; then
   DISPATCHER="torch"
 fi
 ATTN_BACKEND="${ATTN_BACKEND:-fa4}"
-PARAM_OFFLOAD="${PARAM_OFFLOAD:-false}"
+HYBRID_ENGINE="${HYBRID_ENGINE:-true}"
+# Colocate (hybrid_engine=true) defaults param_offload=true so training weights offload to CPU during rollout.
+# In disaggregated/standalone setups (or explicit memory-abundant speedup runs), override PARAM_OFFLOAD=false.
+if [[ -z "${PARAM_OFFLOAD:-}" ]]; then
+  if [[ "${HYBRID_ENGINE}" == "true" ]]; then
+    PARAM_OFFLOAD="true"
+  else
+    PARAM_OFFLOAD="false"
+  fi
+fi
 OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD:-true}"
 
 MAX_TOK_PER_GPU="${MAX_TOK_PER_GPU:-$(( (PROMPT_LEN + RESP_LEN + 2048 + CP_SIZE - 1) / CP_SIZE ))}"
@@ -85,7 +94,7 @@ CMD=(
   "actor_rollout_ref.model.path=${MODEL_PATH}"
   actor_rollout_ref.model.trust_remote_code=true
   actor_rollout_ref.model.use_remove_padding=true
-  actor_rollout_ref.hybrid_engine=true
+  "actor_rollout_ref.hybrid_engine=${HYBRID_ENGINE}"
   actor_rollout_ref.actor.automodel.distributed_strategy=fsdp2
   "actor_rollout_ref.actor.automodel.ep_size=${EP_SIZE}"
   "actor_rollout_ref.actor.automodel.cp_size=${CP_SIZE}"
