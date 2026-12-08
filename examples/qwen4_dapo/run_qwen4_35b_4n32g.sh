@@ -11,26 +11,30 @@ VAL_FILE="${VAL_FILE:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai
 NNODES="${NNODES:-4}"
 NGPUS_PER_NODE="${NGPUS_PER_NODE:-8}"
 
-# 4D Parallelism knobs for Automodel
-CP_SIZE="${CP_SIZE:-4}"
+# Sequence & Batch knobs (default 2K + 64K = 66K)
+PROMPT_LEN="${PROMPT_LEN:-2048}"
+RESP_LEN="${RESP_LEN:-65536}"
+MAX_MODEL_LEN="${MAX_MODEL_LEN:-$((PROMPT_LEN + RESP_LEN + 2048))}"
+
+# 4D Parallelism & Memory knobs for Automodel
+# Auto-pick CP=1 for <=16K (2x faster training) and CP=4 for >16K (64K OOM guard) unless CP_SIZE is set.
+if [[ -z "${CP_SIZE:-}" ]]; then
+  if [[ "${RESP_LEN}" -le 16384 ]]; then
+    CP_SIZE=1
+  else
+    CP_SIZE=4
+  fi
+fi
 EP_SIZE="${EP_SIZE:-8}"
 DP_REPLICATE="${DP_REPLICATE:-1}"
 DISPATCHER="${DISPATCHER:-deepep}"
 if [[ "${EP_SIZE}" == "1" ]]; then
   DISPATCHER="torch"
 fi
-if [[ -z "${ATTN_BACKEND:-}" ]]; then
-  if [[ "${CP_SIZE}" -ge 4 ]]; then
-    ATTN_BACKEND="fa4"
-  else
-    ATTN_BACKEND="flex"
-  fi
-fi
+ATTN_BACKEND="${ATTN_BACKEND:-fa4}"
+PARAM_OFFLOAD="${PARAM_OFFLOAD:-false}"
+OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD:-true}"
 
-# Sequence & Batch knobs (2K + 64K = 66K)
-PROMPT_LEN="${PROMPT_LEN:-2048}"
-RESP_LEN="${RESP_LEN:-65536}"
-MAX_MODEL_LEN="${MAX_MODEL_LEN:-$((PROMPT_LEN + RESP_LEN + 2048))}"
 MAX_TOK_PER_GPU="${MAX_TOK_PER_GPU:-$(( (PROMPT_LEN + RESP_LEN + 2048 + CP_SIZE - 1) / CP_SIZE ))}"
 if [[ "${MAX_TOK_PER_GPU}" -lt 16384 ]]; then
   MAX_TOK_PER_GPU=16384
@@ -39,10 +43,10 @@ fi
 TRAIN_BS="${TRAIN_BS:-32}"
 MINI_BS="${MINI_BS:-32}"
 ROLLOUT_N="${ROLLOUT_N:-8}"
-ROLLOUT_TP="${ROLLOUT_TP:-8}"
-ROLLOUT_EP="${ROLLOUT_EP:-8}"
-ROLLOUT_GPU_MEM="${ROLLOUT_GPU_MEM:-0.65}"
-ROLLOUT_MAX_REQS="${ROLLOUT_MAX_REQS:-16}"
+ROLLOUT_TP="${ROLLOUT_TP:-4}"
+ROLLOUT_EP="${ROLLOUT_EP:-1}"
+ROLLOUT_GPU_MEM="${ROLLOUT_GPU_MEM:-0.70}"
+ROLLOUT_MAX_REQS="${ROLLOUT_MAX_REQS:-64}"
 ROLLOUT_CHUNK="${ROLLOUT_CHUNK:-8192}"
 
 TOTAL_STEPS="${TOTAL_STEPS:-5}"
@@ -50,15 +54,15 @@ VAL_BEFORE_TRAIN="${VAL_BEFORE_TRAIN:-false}"
 TEST_FREQ="${TEST_FREQ:--1}"
 SAVE_FREQ="${SAVE_FREQ:--1}"
 FILTER_GROUPS="${FILTER_GROUPS:-true}"
-ROUTER_REPLAY_MODE="${ROUTER_REPLAY_MODE:-disabled}"
+ROUTER_REPLAY_MODE="${ROUTER_REPLAY_MODE:-R3}"
 ENABLE_ROLLOUT_R3="false"
 if [[ "${ROUTER_REPLAY_MODE}" == "R3" ]]; then
   ENABLE_ROLLOUT_R3="true"
 fi
-GATE_PRECISION="${GATE_PRECISION:-float32}"
-AUX_LOSS_COEFF="${AUX_LOSS_COEFF:-null}"
+GATE_PRECISION="${GATE_PRECISION:-null}"
+AUX_LOSS_COEFF="${AUX_LOSS_COEFF:-0.0}"
 KV_FP4_QUANT="${KV_FP4_QUANT:-false}"
-SGLANG_DISABLE_KV_FP4="${SGLANG_DISABLE_KV_FP4:-false}"
+SGLANG_DISABLE_KV_FP4="${SGLANG_DISABLE_KV_FP4:-true}"
 EXP_NAME="${EXP_NAME:-qwen4_cp${CP_SIZE}_ep${EP_SIZE}_dpr${DP_REPLICATE}_${ATTN_BACKEND}_${DISPATCHER}}"
 PROJECT_NAME="${PROJECT_NAME:-qwen4_35b_dapo}"
 CKPT_DIR="${CKPT_DIR:-/mnt/dolphinfs/ssd_pool/docker/user/hadoop-xt-ai-search/ai-search/wangshulin02/qwen4_dapo/checkpoints/${EXP_NAME}}"
@@ -92,8 +96,8 @@ CMD=(
   actor_rollout_ref.actor.automodel.freeze_ple_embeddings=true
   actor_rollout_ref.actor.automodel.activation_checkpointing=true
   "actor_rollout_ref.actor.automodel.router_replay.mode=${ROUTER_REPLAY_MODE}"
-  actor_rollout_ref.actor.automodel.param_offload=true
-  actor_rollout_ref.actor.automodel.optimizer_offload=true
+  "actor_rollout_ref.actor.automodel.param_offload=${PARAM_OFFLOAD}"
+  "actor_rollout_ref.actor.automodel.optimizer_offload=${OPTIMIZER_OFFLOAD}"
   actor_rollout_ref.actor.automodel.model_dtype=bf16
   actor_rollout_ref.actor.automodel.mp_param_dtype=bf16
   actor_rollout_ref.actor.automodel.mp_reduce_dtype=bf16
