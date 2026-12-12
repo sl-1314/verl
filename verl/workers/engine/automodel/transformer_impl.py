@@ -814,6 +814,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         use_fused_kernels = tu.get_non_tensor_data(data=micro_batch, key="use_fused_kernels", default=False)
         temperature = micro_batch["temperature"]
         temperature_item = temperature
+        temperature_is_one = not isinstance(temperature, torch.Tensor) and float(temperature) == 1.0
         if use_fused_kernels:
             assert not isinstance(temperature, torch.Tensor), (
                 "use_fused_kernels does not support per sample temperature yet"
@@ -833,7 +834,7 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
         cp_mesh = self._get_cp_mesh()
         cp_enabled = cp_mesh is not None
         owns_cp = self._owns_cp_attention()
-        output_args = {}
+        output_args = {"temperature_is_one": temperature_is_one}
 
         if use_remove_padding:
             temperature_rmpad = verl_F.expand_as_nested(temperature, input_ids).values()
@@ -1040,7 +1041,8 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
                 if isinstance(logits_rmpad, DTensor):
                     logits_rmpad = logits_rmpad.full_tensor()
-                logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
+                if not output_args.get("temperature_is_one", False):
+                    logits_rmpad = logits_rmpad / temperature_rmpad.clamp(min=1e-8).unsqueeze(-1).to(logits_rmpad.dtype)
 
                 inplace_backward = True
                 if calculate_entropy:
@@ -1101,9 +1103,10 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 # With TP, logits are DTensors sharded on vocab dim; gather for log_softmax.
                 if isinstance(logits, DTensor):
                     logits = logits.full_tensor()
-                temperature = output_args["temperature"]
-                temperature = temperature.unsqueeze(-1).unsqueeze(-1)
-                logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
+                if not output_args.get("temperature_is_one", False):
+                    temperature = output_args["temperature"]
+                    temperature = temperature.unsqueeze(-1).unsqueeze(-1)
+                    logits = logits / temperature.clamp(min=1e-8).to(logits.dtype)
 
                 if calculate_entropy:
                     if not self.engine_config.entropy_checkpointing:
