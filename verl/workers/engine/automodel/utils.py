@@ -231,6 +231,8 @@ def build_automodel_model(
         backend_kwargs = dict(engine_config.backend_config)
         if any(f.name == "kv_fp4_quant" for f in _dc_fields(BackendConfig)):
             backend_kwargs.setdefault("kv_fp4_quant", bool(getattr(engine_config, "kv_fp4_quant", False)))
+        if backend_kwargs.get("fp8_native", False) and getattr(engine_config, "forward_only", False):
+            backend_kwargs["fp8_keep_master_weights"] = False
         kwargs["backend"] = BackendConfig(**backend_kwargs)
 
     if not kwargs.get("force_hf", False):

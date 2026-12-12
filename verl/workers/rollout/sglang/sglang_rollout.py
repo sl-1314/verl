@@ -60,6 +60,64 @@ def _strip_lora_base_layer(name: str) -> str:
     return name.replace(".base_layer.", ".") if ".base_layer." in name else name
 
 
+async def _sgl_update_weights_compat(
+    engine,
+    params_batch: list[tuple[str, torch.Tensor]],
+    device_mesh_key: str,
+    device_mesh: DeviceMesh,
+    load_format: str | None = None,
+):
+    """HTTP-safe wrapper around ``sglang.srt.weight_sync.utils.update_weights``.
+
+    Upstream sglang@main calls ``get_parallel().pp_size`` and ``engine.serialize_tensors_per_rank``,
+    which require an in-process SGLang Engine context; ``AsyncHttpServerAdapter`` runs in the
+    trainer worker over HTTP (``pp_size=1``).
+    """
+    if hasattr(engine, "serialize_tensors_per_rank"):
+        return await sgl_update_weights(
+            engine=engine,
+            params_batch=params_batch,
+            device_mesh_key=device_mesh_key,
+            device_mesh=device_mesh,
+            load_format=load_format,
+        )
+
+    import torch.distributed as dist
+    from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+    from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+    try:
+        from sglang.srt.model_executor.model_runner import LocalSerializedTensor
+    except ImportError:
+        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
+
+    monkey_patch_torch_reductions()
+    tp_mesh = device_mesh[device_mesh_key]
+    infer_tp_size = tp_mesh.mesh.size()[0]
+    infer_tp_rank = tp_mesh.get_local_rank()
+    tp_group = tp_mesh.get_group()
+    tp_rank_zero = tp_mesh.mesh.tolist()[0]
+
+    named_tensors_batch = [
+        (name, MultiprocessingSerializer.serialize(_preprocess_tensor_for_update_weights(tensor.detach())))
+        for name, tensor in params_batch
+    ]
+    gathered = [None for _ in range(infer_tp_size)] if infer_tp_rank == 0 else None
+    dist.gather_object(obj=named_tensors_batch, object_gather_list=gathered, dst=tp_rank_zero, group=tp_group)
+    if infer_tp_rank != 0:
+        return None
+
+    named_tensors = [
+        (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
+        for group in zip(*gathered, strict=True)
+    ]
+    req = UpdateWeightsFromTensorReqInput(
+        serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)],
+        load_format=load_format,
+    )
+    return await engine.update_weights_from_tensor(req)
+
+
 def _to_ipc_device(tensor: torch.Tensor) -> torch.Tensor:
     """Move a CPU tensor to the device, one at a time: sglang's IPC patch indexes a reducer slot
     that only device tensors have."""
@@ -328,7 +386,7 @@ class ServerAdapter(BaseRollout):
                     load_format = None
                     if use_quantized_refit:
                         load_format = LOADER_FQN
-                    resp = await sgl_update_weights(
+                    resp = await _sgl_update_weights_compat(
                         engine=self._engine,
                         params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
                         device_mesh_key="infer_tp",
@@ -338,7 +396,7 @@ class ServerAdapter(BaseRollout):
                     if resp and resp.get("success") is False:
                         raise RuntimeError(f"update_weights_from_tensor failed: {resp}")
                 if use_quantized_refit:
-                    resp = await sgl_update_weights(
+                    resp = await _sgl_update_weights_compat(
                         engine=self._engine,
                         params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
                         device_mesh_key="infer_tp",

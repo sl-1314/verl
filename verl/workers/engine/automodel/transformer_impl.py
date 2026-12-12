@@ -188,6 +188,9 @@ class AutomodelEngine(BaseEngine):
             self.optimizer = self._build_optimizer(self.module)
             # maybe shard optimizer for MegatronFSDP
             maybe_fully_shard_optimizer(self.module, self.optimizer, self.distributed_config)
+            from nemo_automodel.components.moe.deep_gemm_fp8 import register_fp8_requant_hook
+
+            register_fp8_requant_hook(self.module, self.optimizer)
             self.lr_scheduler = self._build_lr_scheduler(self.optimizer)
         else:
             self.optimizer = None
@@ -567,10 +570,11 @@ class AutomodelEngine(BaseEngine):
         adapter = getattr(unwrapped, "state_dict_adapter", None)
 
         if adapter is not None and peft_config is None:
+            fp8_native = bool(getattr(adapter, "fp8_native", False))
             frozen_names = {
                 pname.replace("_checkpoint_wrapped_module.", "")
                 for pname, p in self.module.named_parameters()
-                if not p.requires_grad
+                if not p.requires_grad and not (fp8_native and pname.endswith(("_fp8", "_scale_inv")))
             }
             freeze_ple = bool(getattr(self.engine_config, "freeze_ple_embeddings", True))
 
@@ -582,7 +586,73 @@ class AutomodelEngine(BaseEngine):
                             continue
                         if freeze_ple and is_engram_table_param(clean_name):
                             continue
+                        if fp8_native and clean_name.endswith((".gate_and_up_projs", ".down_projs")):
+                            continue
                         if (
+                            fp8_native
+                            and isinstance(param, DTensor)
+                            and "ep" in param.device_mesh.mesh_dim_names
+                            and clean_name.endswith(
+                                (
+                                    ".gate_and_up_projs_fp8",
+                                    ".gate_and_up_projs_scale_inv",
+                                    ".down_projs_fp8",
+                                    ".down_projs_scale_inv",
+                                )
+                            )
+                            and hasattr(adapter, "moe_config")
+                        ):
+                            from nemo_automodel.components.moe.state_dict_utils import get_expert_slice_for_rank
+
+                            mesh = param.device_mesh
+                            n_experts = adapter.moe_config.n_routed_experts
+                            local_tensor, _, _ = get_expert_slice_for_rank(param, n_experts)
+                            ep_group = mesh.get_group("ep")
+                            ep_rank = mesh.get_local_rank("ep")
+                            ep_size = mesh["ep"].size()
+                            experts_per_rank = n_experts // ep_size
+                            remainder = n_experts % ep_size
+                            expert_prefix = clean_name.rsplit(".", 1)[0]
+                            inter_dim = adapter.moe_config.moe_inter_dim
+                            is_gate_up = ".gate_and_up_projs_" in clean_name
+                            is_scale = clean_name.endswith("_scale_inv")
+                            hf_suffix = "weight_scale_inv" if is_scale else "weight"
+                            split_dim = (inter_dim + 127) // 128 if is_scale else inter_dim
+                            is_fp8_dtype = local_tensor.dtype == torch.float8_e4m3fn
+
+                            for src_ep_rank in range(ep_size):
+                                if src_ep_rank < remainder:
+                                    n_src = experts_per_rank + 1
+                                    s_exp = src_ep_rank * n_src
+                                else:
+                                    n_src = experts_per_rank
+                                    s_exp = (
+                                        remainder * (experts_per_rank + 1)
+                                        + (src_ep_rank - remainder) * experts_per_rank
+                                    )
+                                if n_src == 0:
+                                    continue
+                                buf = (
+                                    local_tensor.contiguous()
+                                    if src_ep_rank == ep_rank
+                                    else torch.empty(
+                                        (n_src, *local_tensor.shape[1:]),
+                                        dtype=local_tensor.dtype,
+                                        device=local_tensor.device,
+                                    )
+                                )
+                                comm_buf = buf.view(torch.uint8) if is_fp8_dtype else buf
+                                torch.distributed.broadcast(comm_buf, group_src=src_ep_rank, group=ep_group)
+                                for i in range(n_src):
+                                    eid = s_exp + i
+                                    t = buf[i]
+                                    if is_gate_up:
+                                        yield f"{expert_prefix}.{eid}.gate_proj.{hf_suffix}", t[:split_dim].contiguous()
+                                        yield f"{expert_prefix}.{eid}.up_proj.{hf_suffix}", t[split_dim:].contiguous()
+                                    else:
+                                        yield f"{expert_prefix}.{eid}.down_proj.{hf_suffix}", t.contiguous()
+                                del buf
+                        elif (
                             isinstance(param, DTensor)
                             and "ep" in param.device_mesh.mesh_dim_names
                             and clean_name.endswith((".gate_and_up_projs", ".down_projs"))

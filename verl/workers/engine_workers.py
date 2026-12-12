@@ -755,15 +755,26 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
 
             engine_config = getattr(self.actor.engine, "engine_config", None)
-            overrides = getattr(engine_config, "override_transformer_config", None) or {}
-            weight_quantizer = dispatch_rollout_weight_quantizer(
-                model_config=model_config,
-                rollout_config=self.config.rollout,
-                qat_config=getattr(engine_config, "qat", None),
-                real_nvfp4_bf16_layers=bf16_layers_at_start_end(overrides) if real_nvfp4_enabled(overrides) else None,
+            backend_cfg = getattr(engine_config, "backend_config", None) or {}
+            rollout_quant = getattr(self.config.rollout, "quantization", None)
+            has_rollout_override = bool(
+                rollout_quant is not None
+                and (
+                    getattr(rollout_quant, "linear", None)
+                    or getattr(rollout_quant, "moe", None)
+                    or getattr(rollout_quant, "config_file", None)
+                )
             )
-            if weight_quantizer is not None:
-                self.actor.engine.set_rollout_weight_quantizer(weight_quantizer)
+            if not (bool(backend_cfg.get("fp8_native", False)) and not has_rollout_override):
+                overrides = getattr(engine_config, "override_transformer_config", None) or {}
+                weight_quantizer = dispatch_rollout_weight_quantizer(
+                    model_config=model_config,
+                    rollout_config=self.config.rollout,
+                    qat_config=getattr(engine_config, "qat", None),
+                    real_nvfp4_bf16_layers=bf16_layers_at_start_end(overrides) if real_nvfp4_enabled(overrides) else None,
+                )
+                if weight_quantizer is not None:
+                    self.actor.engine.set_rollout_weight_quantizer(weight_quantizer)
 
         # Free cached GPU memory so colocated vLLM processes can see it via cudaMemGetInfo
         aggressive_empty_cache(force_sync=True)
