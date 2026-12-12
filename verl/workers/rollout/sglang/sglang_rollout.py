@@ -98,6 +98,39 @@ async def _sgl_update_weights_compat(
     tp_group = tp_mesh.get_group()
     tp_rank_zero = tp_mesh.mesh.tolist()[0]
 
+    if load_format is None and params_batch:
+        from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
+
+        processed = []
+        offset = 0
+        aligned = True
+        for name, tensor in params_batch:
+            t = _preprocess_tensor_for_update_weights(tensor.detach())
+            if not t.is_contiguous():
+                t = t.contiguous()
+            if offset % t.dtype.itemsize != 0:
+                aligned = False
+            offset += t.numel() * t.dtype.itemsize
+            processed.append((name, t))
+        if not aligned:
+            processed.sort(key=lambda item: item[1].dtype.itemsize, reverse=True)
+        bucket = FlattenedTensorBucket(named_tensors=processed)
+        payload = MultiprocessingSerializer.serialize(
+            {"flattened_tensor": bucket.get_flattened_tensor(), "metadata": bucket.metadata}
+        )
+        gathered = [None for _ in range(infer_tp_size)] if infer_tp_rank == 0 else None
+        dist.gather_object(obj=payload, object_gather_list=gathered, dst=tp_rank_zero, group=tp_group)
+        resp = None
+        if infer_tp_rank == 0:
+            req = UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=gathered,
+                load_format="flattened_bucket",
+            )
+            resp = await engine.update_weights_from_tensor(req)
+        dist.barrier(group=tp_group)
+        del bucket, processed, payload
+        return resp
+
     named_tensors_batch = [
         (name, MultiprocessingSerializer.serialize(_preprocess_tensor_for_update_weights(tensor.detach())))
         for name, tensor in params_batch
