@@ -351,7 +351,7 @@ def load_automodel_model_to_gpu(model):
 
 
 @torch.no_grad()
-def offload_automodel_optimizer(optimizer):
+def offload_automodel_optimizer(optimizer, empty_cache=True):
     """Offload optimizer state to CPU."""
     if not optimizer.state:
         return
@@ -361,6 +361,9 @@ def offload_automodel_optimizer(optimizer):
             for key, value in state.items():
                 if isinstance(value, torch.Tensor):
                     state[key] = value.to("cpu", non_blocking=True)
+    if empty_cache:
+        get_torch_device().synchronize()
+        get_torch_device().empty_cache()
 
 
 @torch.no_grad()
