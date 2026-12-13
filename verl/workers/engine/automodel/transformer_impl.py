@@ -97,6 +97,13 @@ class AutomodelEngine(BaseEngine):
         self.optimizer_config = optimizer_config
         self.checkpoint_config = checkpoint_config
 
+        model_mtp = getattr(self.model_config, "mtp", None)
+        if model_mtp is not None and getattr(model_mtp, "enable", False) and getattr(model_mtp, "enable_train", False):
+            raise NotImplementedError(
+                "AutomodelEngine does not support MTP training (model.mtp.enable_train=True); "
+                "set enable_rollout=True and enable_train=False for rollout-only speculative decoding."
+            )
+
         self.mode = None
         self.rank = torch.distributed.get_rank()
 
