@@ -1609,11 +1609,17 @@ class PPOTrainer(ABC):
             return batch
 
         # 1. compute log probs
+        chain_offload = (
+            os.environ.get("QWEN4_COLOCATE_CHAIN_OFFLOAD", "0") == "1"
+            and getattr(getattr(self.config.trainer, "v1", None), "trainer_mode", "") == "sync"
+            and not self.use_reference_policy
+        )
         batch.extra_info.update(
             {
                 "calculate_entropy": True,
                 "compute_loss": False,
                 "temperature": self.config.actor_rollout_ref.rollout.temperature,
+                "offload_model_on_exit": not chain_offload,
             }
         )
         output: KVBatchMeta = self.actor_rollout_wg.compute_log_prob(batch)
@@ -1810,6 +1816,10 @@ class PPOTrainer(ABC):
         score_centering = bool(
             self.config.actor_rollout_ref.actor.policy_loss.get("rollout_correction", {}).get("score_centering", False)
         )
+        chain_offload = (
+            os.environ.get("QWEN4_COLOCATE_CHAIN_OFFLOAD", "0") == "1"
+            and getattr(getattr(self.config.trainer, "v1", None), "trainer_mode", "") == "sync"
+        )
         extra_info = {
             "calculate_entropy": calculate_entropy,
             "distillation_use_topk": distillation_use_topk,
@@ -1821,6 +1831,7 @@ class PPOTrainer(ABC):
             "seed": self.config.actor_rollout_ref.actor.data_loader_seed,
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
+            "offload_model_on_exit": not chain_offload,
         }
         batch.extra_info.update(extra_info)
 

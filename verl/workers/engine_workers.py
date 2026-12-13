@@ -291,6 +291,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         maybe_fix_3d_position_ids(data)
         batch_size_per_dp = data.shape[0]
         disable_auto_offload = tu.pop(data, key="disable_auto_offload", default=False)
+        offload_model_on_exit = tu.pop(data, key="offload_model_on_exit", default=True)
         mini_batch_size = tu.pop(data, key="mini_batch_size", default=None)
         num_mini_batch = tu.pop(data, key="num_mini_batch", default=None)
         epochs = tu.pop(data, key="epochs", default=1)
@@ -318,7 +319,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         )
 
         with (
-            self.engine.train_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.train_mode(
+                disable_auto_offload=disable_auto_offload, offload_model_on_exit=offload_model_on_exit
+            ),
             Timer(name="train_batch", logger=None),
         ):
             # update
@@ -439,6 +442,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         global_token_num = tu.get(data, key="global_token_num")
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
+        offload_model_on_exit = tu.get(data, key="offload_model_on_exit", default=True)
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
         images_seqlens = tu.get(data, key="images_seqlens", default=None)
 
@@ -458,7 +462,9 @@ class TrainingWorker(Worker, DistProfilerExtension):
         loss_function = self.loss_fn if compute_loss else None
 
         with (
-            self.engine.eval_mode(disable_auto_offload=disable_auto_offload),
+            self.engine.eval_mode(
+                disable_auto_offload=disable_auto_offload, offload_model_on_exit=offload_model_on_exit
+            ),
             Timer(name="eval_batch", logger=None) as timer,
         ):
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()

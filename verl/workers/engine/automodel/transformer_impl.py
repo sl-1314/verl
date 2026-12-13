@@ -448,7 +448,10 @@ class AutomodelEngine(BaseEngine):
             if model:
                 offload_automodel_model_to_cpu(self.module)
             if optimizer and self.optimizer is not None:
-                offload_automodel_optimizer(self.optimizer)
+                offload_automodel_optimizer(
+                    self.optimizer,
+                    empty_cache=model or os.environ.get("QWEN4_COLOCATE_CHAIN_OFFLOAD", "0") != "1",
+                )
         else:
             raise ValueError(f"Invalid device type: {device}")
 

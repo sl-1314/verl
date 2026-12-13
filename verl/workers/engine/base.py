@@ -345,6 +345,7 @@ class BaseEngineCtx:
         self.mode = mode
         assert self.mode in ("train", "eval")
         self.disable_auto_offload = kwargs.pop("disable_auto_offload", False)
+        self.offload_model_on_exit = kwargs.pop("offload_model_on_exit", True)
         self.zero_grad_on_exit = kwargs.pop("zero_grad_on_exit", True)
 
     def _context_switch(self, device):
@@ -353,14 +354,16 @@ class BaseEngineCtx:
         if device != "cpu":
             if not self.engine.is_param_offload_enabled and not self.engine.is_optimizer_offload_enabled:
                 return
+        model_flag = self.engine.is_param_offload_enabled and (device != "cpu" or self.offload_model_on_exit)
+        grad_flag = model_flag
         if self.mode == "eval":
-            self.engine.to(device=device, model=self.engine.is_param_offload_enabled, optimizer=False, grad=False)
+            self.engine.to(device=device, model=model_flag, optimizer=False, grad=False)
         elif self.mode == "train":
             self.engine.to(
                 device=device,
-                model=self.engine.is_param_offload_enabled,
+                model=model_flag,
                 optimizer=self.engine.is_optimizer_offload_enabled,
-                grad=self.engine.is_param_offload_enabled,
+                grad=grad_flag,
             )
 
     def __enter__(self):

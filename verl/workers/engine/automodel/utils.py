@@ -323,6 +323,8 @@ def _ensure_automodel_kv_fp4_quant(model) -> None:
 @torch.no_grad()
 def offload_automodel_model_to_cpu(model, empty_cache=True):
     """Offload an FSDP2-wrapped model to CPU (reshard, move to CPU, optional cache clear)."""
+    if all(p.device.type == "cpu" for p in model.parameters()):
+        return
     from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
     from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
 
@@ -347,6 +349,8 @@ def offload_automodel_model_to_cpu(model, empty_cache=True):
 def load_automodel_model_to_gpu(model):
     """Load model back to GPU."""
     device = get_device_id()
+    if all(p.device.type == "cuda" for p in model.parameters()):
+        return
     model.to(device, non_blocking=True)
 
 
@@ -365,6 +369,8 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
     if empty_cache:
         get_torch_device().synchronize()
         get_torch_device().empty_cache()
+    else:
+        get_torch_device().synchronize()
 
 
 @torch.no_grad()
