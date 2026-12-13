@@ -50,21 +50,25 @@ if [[ -z "${PARAM_OFFLOAD:-}" ]]; then
 fi
 OPTIMIZER_OFFLOAD="${OPTIMIZER_OFFLOAD:-true}"
 
-# Keep <=20480 under CP=4+FA4 to stay safely under fa4_qsa int32 mask limit (M <= 23,152)
+# Keep <=21504 under CP=4+FA4 to stay safely under fa4_qsa int32 mask limit (M <= 23,152)
 if [[ -z "${MAX_TOK_PER_GPU:-}" ]]; then
-  MAX_TOK_PER_GPU="$(( (PROMPT_LEN + RESP_LEN + 2048 + CP_SIZE - 1) / CP_SIZE ))"
-  if [[ "${MAX_TOK_PER_GPU}" -lt 17408 ]]; then
-    MAX_TOK_PER_GPU=17408
+  if [[ "${CP_SIZE}" -eq 4 && "${RESP_LEN}" -ge 65536 ]]; then
+    MAX_TOK_PER_GPU=21504
+  else
+    MAX_TOK_PER_GPU="$(( (PROMPT_LEN + RESP_LEN + 2048 + CP_SIZE - 1) / CP_SIZE ))"
+    if [[ "${MAX_TOK_PER_GPU}" -lt 17408 ]]; then
+      MAX_TOK_PER_GPU=17408
+    fi
   fi
 fi
 
 TRAIN_BS="${TRAIN_BS:-32}"
 MINI_BS="${MINI_BS:-32}"
 ROLLOUT_N="${ROLLOUT_N:-8}"
-ROLLOUT_TP="${ROLLOUT_TP:-4}"
+ROLLOUT_TP="${ROLLOUT_TP:-8}"
 ROLLOUT_EP="${ROLLOUT_EP:-1}"
-ROLLOUT_GPU_MEM="${ROLLOUT_GPU_MEM:-0.70}"
-ROLLOUT_MAX_REQS="${ROLLOUT_MAX_REQS:-32}"
+ROLLOUT_GPU_MEM="${ROLLOUT_GPU_MEM:-0.65}"
+ROLLOUT_MAX_REQS="${ROLLOUT_MAX_REQS:-64}"
 ROLLOUT_CHUNK="${ROLLOUT_CHUNK:-8192}"
 ENTROPY_CHUNKING="${ENTROPY_CHUNKING:-true}"
 
@@ -92,12 +96,20 @@ if [[ "${PRECISION}" == "fp8" ]]; then
   EXPERTS_BACKEND="deep_gemm"
   FP8_NATIVE="true"
   FP8_KEEP_MASTER="true"
+  export QWEN4_FAST_REFIT="${QWEN4_FAST_REFIT:-1}"
 else
   EXPERTS_BACKEND="torch_mm"
   FP8_NATIVE="false"
   FP8_KEEP_MASTER="false"
   FP8_DISPATCH="false"
 fi
+
+if [[ "${PARAM_OFFLOAD}" == "true" ]]; then
+  export QWEN4_COLOCATE_CHAIN_OFFLOAD="${QWEN4_COLOCATE_CHAIN_OFFLOAD:-1}"
+  export QWEN4_PINNED_OFFLOAD="${QWEN4_PINNED_OFFLOAD:-1}"
+fi
+# Keep expandable_segments=True for 64K variable lengths; set =1 only for 8K short-seq runs
+export QWEN4_DISABLE_EXPANDABLE_SEGMENTS="${QWEN4_DISABLE_EXPANDABLE_SEGMENTS:-0}"
 
 EXP_NAME="${EXP_NAME:-qwen4_${PRECISION}_cp${CP_SIZE}_ep${EP_SIZE}_dpr${DP_REPLICATE}_${ATTN_BACKEND}_disp${FP8_DISPATCH}}"
 PROJECT_NAME="${PROJECT_NAME:-qwen4_35b_fp8_rl}"
