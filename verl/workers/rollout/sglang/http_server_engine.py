@@ -398,6 +398,7 @@ class HttpServerAdapter(EngineBase):
                 "serialized_named_tensors": serialized_named_tensors,
                 "load_format": load_format,
                 "flush_cache": flush_cache,
+                "selector": getattr(req, "selector", "all"),
             },
         )
 
@@ -803,6 +804,7 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
                 "serialized_named_tensors": serialized_named_tensors,
                 "load_format": load_format,
                 "flush_cache": flush_cache,
+                "selector": getattr(req, "selector", "all"),
             },
         )
 

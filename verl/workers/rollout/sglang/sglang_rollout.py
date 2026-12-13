@@ -66,6 +66,7 @@ async def _sgl_update_weights_compat(
     device_mesh_key: str,
     device_mesh: DeviceMesh,
     load_format: str | None = None,
+    selector: str = "all",
 ):
     """HTTP-safe wrapper around ``sglang.srt.weight_sync.utils.update_weights``.
 
@@ -125,6 +126,7 @@ async def _sgl_update_weights_compat(
             req = UpdateWeightsFromTensorReqInput(
                 serialized_named_tensors=gathered,
                 load_format="flattened_bucket",
+                selector=selector,
             )
             resp = await engine.update_weights_from_tensor(req)
         dist.barrier(group=tp_group)
@@ -186,6 +188,7 @@ async def _sgl_update_weights_compat(
                     MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)
                 ],
                 load_format=load_format,
+                selector=selector,
             )
             resp = await engine.update_weights_from_tensor(req)
         dist.barrier(group=tp_group)
@@ -208,6 +211,7 @@ async def _sgl_update_weights_compat(
     req = UpdateWeightsFromTensorReqInput(
         serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)],
         load_format=load_format,
+        selector=selector,
     )
     return await engine.update_weights_from_tensor(req)
 
@@ -373,6 +377,23 @@ class ServerAdapter(BaseRollout):
             return self._pd_tp_local_rank == 0
         return self.device_mesh["infer_tp"].get_local_rank() == 0
 
+    def _get_weight_selector(self) -> str:
+        """Select ``target`` when rollout-only MTP keeps frozen draft weights on SGLang."""
+        mtp_cfg = getattr(self.config, "mtp", None)
+        model_mtp_cfg = getattr(self.model_config, "mtp", None)
+        if (
+            mtp_cfg is not None
+            and getattr(mtp_cfg, "enable", False)
+            and getattr(mtp_cfg, "enable_rollout", False)
+            and not (
+                model_mtp_cfg is not None
+                and getattr(model_mtp_cfg, "enable", False)
+                and getattr(model_mtp_cfg, "enable_train", False)
+            )
+        ):
+            return "target"
+        return "all"
+
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
 
@@ -480,10 +501,11 @@ class ServerAdapter(BaseRollout):
                 if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
                 else ()
             )
+            _weight_selector = self._get_weight_selector()
             _t0 = _time.perf_counter() if _prof else 0.0
             session_leader = self._engine is not None and self._is_server_tp_leader()
             if session_leader:
-                resp = await self._engine.begin_weight_update()
+                resp = await self._engine.begin_weight_update(selector=_weight_selector)
                 if resp and resp.get("success") is False:
                     raise RuntimeError(f"begin_weight_update failed: {resp}")
             _t_begin = _time.perf_counter() if _prof else 0.0
@@ -518,6 +540,7 @@ class ServerAdapter(BaseRollout):
                         device_mesh_key="infer_tp",
                         device_mesh=self.device_mesh,
                         load_format=load_format,
+                        selector=_weight_selector,
                     )
                     if _prof:
                         _t_sync_sum += _time.perf_counter() - _tb1
@@ -530,6 +553,7 @@ class ServerAdapter(BaseRollout):
                         device_mesh_key="infer_tp",
                         device_mesh=self.device_mesh,
                         load_format=LOADER_FQN,
+                        selector=_weight_selector,
                     )
                     if resp and resp.get("success") is False:
                         raise RuntimeError(f"finalize update_weights_from_tensor failed: {resp}")
@@ -621,6 +645,7 @@ class ServerAdapter(BaseRollout):
             serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
             load_format=LOADER_FQN,
             flush_cache=flush_cache,
+            selector=self._get_weight_selector(),
         )
         await self._engine.update_weights_from_tensor(req)
 
