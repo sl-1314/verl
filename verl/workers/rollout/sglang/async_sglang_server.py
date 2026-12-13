@@ -806,11 +806,26 @@ class SGLangHttpServer:
 
         # Re-key backend spec-decoding stats to the rollout-common names.
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            extra_fields["spec_num_draft_tokens"] = int(
-                meta_info.get("spec_draft_token_num", self.config.mtp.speculative_num_draft_tokens)
-            )
-            extra_fields["spec_num_accepted_tokens"] = int(meta_info.get("spec_accept_token_num", 0))
-            extra_fields["spec_num_verify_steps"] = int(meta_info.get("spec_verify_ct", 0))
+            verify_ct = int(meta_info.get("spec_verify_ct") or 0)
+            if "spec_num_correct_drafts" in meta_info:
+                accept_num = int(meta_info["spec_num_correct_drafts"])
+            elif "spec_accept_token_num" in meta_info:
+                accept_num = int(meta_info["spec_accept_token_num"])
+            elif verify_ct > 0:
+                accept_num = max(0, len(token_ids) - 1 - verify_ct)
+            else:
+                accept_num = 0
+            if "spec_num_proposed_drafts" in meta_info:
+                draft_num = int(meta_info["spec_num_proposed_drafts"])
+            elif "spec_draft_token_num" in meta_info:
+                draft_num = int(meta_info["spec_draft_token_num"])
+            elif verify_ct > 0:
+                draft_num = verify_ct * max(1, int(self.config.mtp.speculative_num_draft_tokens) - 1)
+            else:
+                draft_num = 0
+            extra_fields["spec_num_draft_tokens"] = draft_num
+            extra_fields["spec_num_accepted_tokens"] = accept_num
+            extra_fields["spec_num_verify_steps"] = verify_ct
 
         return TokenOutput(
             token_ids=token_ids,
