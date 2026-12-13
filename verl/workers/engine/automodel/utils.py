@@ -353,6 +353,7 @@ def load_automodel_model_to_gpu(model):
 @torch.no_grad()
 def offload_automodel_optimizer(optimizer, empty_cache=True):
     """Offload optimizer state to CPU."""
+    optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
     if not optimizer.state:
         return
     for param_group in optimizer.param_groups:
@@ -369,6 +370,7 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
 @torch.no_grad()
 def load_automodel_optimizer(optimizer, device_id):
     """Load optimizer state back to GPU."""
+    optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
     if not optimizer.state:
         return
     for param_group in optimizer.param_groups:

@@ -433,7 +433,8 @@ class AutomodelEngine(BaseEngine):
         super().to(device=device, model=model, optimizer=optimizer, grad=grad)
 
         if self.engine_config.forward_only:
-            return
+            optimizer = False
+            grad = False
 
         device_name = get_device_name()
         assert device in (device_name, "cpu")
