@@ -897,9 +897,22 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             await self.rollout.resume(tags=["weights"])
         log_gpu_memory_usage("After resume weights", logger=logger)
 
+        infer_tp_info = None
+        if (
+            is_sglang
+            and getattr(self.rollout, "device_mesh", None) is not None
+            and "infer_tp" in self.rollout.device_mesh.mesh_dim_names
+        ):
+            _tp_mesh = self.rollout.device_mesh["infer_tp"]
+            infer_tp_info = {
+                "size": int(_tp_mesh.mesh.size()[0]),
+                "rank": int(_tp_mesh.get_local_rank()),
+                "ranks": _tp_mesh.mesh.tolist(),
+            }
+
         # 2. determine if we need a base weight sync (adapter path only)
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, infer_tp_info=infer_tp_info
         )
 
         do_lora_base_sync = (
@@ -910,7 +923,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         if do_lora_base_sync:
             # The FSDP exporter rejects layered_summon for a base export; Megatron ignores the flag.
             per_tensor_param_base, _base_peft_config = self.actor.engine.get_per_tensor_param(
-                layered_summon=self.layered_summon, base_sync_done=False
+                layered_summon=self.layered_summon, base_sync_done=False, infer_tp_info=infer_tp_info
             )
             await self.rollout.update_weights(
                 per_tensor_param_base, peft_config=_base_peft_config, base_sync_done=False, global_steps=global_steps

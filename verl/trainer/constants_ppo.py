@@ -199,6 +199,7 @@ def get_ppo_ray_runtime_env(config=None):
         "FLASH_ATTENTION_DETERMINISTIC",
         "NCCL_DETERMINISTIC",
         "NCCL_ALGO",
+        "QWEN4_FAST_REFIT",
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

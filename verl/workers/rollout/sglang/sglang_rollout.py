@@ -131,6 +131,67 @@ async def _sgl_update_weights_compat(
         del bucket, processed, payload
         return resp
 
+    from verl.workers.rollout.sglang.utils.qwen4_fast_loader import (
+        FAST_BUCKET_DATA_KEY,
+        FAST_BUCKET_META_KEY,
+        LOADER_FQN as QWEN4_FAST_LOADER_FQN,
+    )
+
+    if load_format == QWEN4_FAST_LOADER_FQN and params_batch:
+        import json
+
+        meta_entries = []
+        views = []
+        offset = 0
+        target_dev = None
+        for name, tensor in params_batch:
+            t = _preprocess_tensor_for_update_weights(tensor.detach())
+            if not t.is_contiguous():
+                t = t.contiguous()
+            if target_dev is None:
+                target_dev = t.device
+            flat_u8 = t.reshape(-1).view(torch.uint8)
+            nbytes = flat_u8.numel()
+            start_b = (offset + 15) & ~15
+            end_b = start_b + nbytes
+            meta_entries.append([name, list(t.shape), str(t.dtype), start_b, end_b])
+            views.append((start_b, end_b, flat_u8))
+            offset = end_b
+
+        meta_bytes = json.dumps(meta_entries, separators=(",", ":")).encode("utf-8")
+        meta_len = len(meta_bytes)
+        tail_bytes = meta_bytes + meta_len.to_bytes(8, "little")
+        data_offset = (offset + 15) & ~15
+        total_bytes = data_offset + len(tail_bytes)
+        data_buf = torch.empty(total_bytes, dtype=torch.uint8, device=target_dev)
+        for start_b, end_b, flat_u8 in views:
+            if end_b > start_b:
+                data_buf[start_b:end_b].copy_(flat_u8)
+        tail_cpu = torch.frombuffer(bytearray(tail_bytes), dtype=torch.uint8)
+        data_buf[data_offset:].copy_(tail_cpu, non_blocking=False)
+
+        named_tensors_batch = [
+            (FAST_BUCKET_DATA_KEY, MultiprocessingSerializer.serialize(data_buf)),
+        ]
+        gathered = [None for _ in range(infer_tp_size)] if infer_tp_rank == 0 else None
+        dist.gather_object(obj=named_tensors_batch, object_gather_list=gathered, dst=tp_rank_zero, group=tp_group)
+        resp = None
+        if infer_tp_rank == 0:
+            named_tensors = [
+                (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
+                for group in zip(*gathered, strict=True)
+            ]
+            req = UpdateWeightsFromTensorReqInput(
+                serialized_named_tensors=[
+                    MultiprocessingSerializer.serialize(named_tensors) for _ in range(infer_tp_size)
+                ],
+                load_format=load_format,
+            )
+            resp = await engine.update_weights_from_tensor(req)
+        dist.barrier(group=tp_group)
+        del data_buf, tail_cpu, views, named_tensors_batch
+        return resp
+
     named_tensors_batch = [
         (name, MultiprocessingSerializer.serialize(_preprocess_tensor_for_update_weights(tensor.detach())))
         for name, tensor in params_batch
@@ -401,6 +462,12 @@ class ServerAdapter(BaseRollout):
                 # send http request
                 await self._engine.load_lora_adapter_from_tensor(req)
         else:
+            fast_loader_fqn = None
+            if not use_quantized_refit and os.environ.get("QWEN4_FAST_REFIT", "0") == "1":
+                from verl.workers.rollout.sglang.utils.qwen4_fast_loader import LOADER_FQN as QWEN4_FAST_LOADER_FQN
+
+                fast_loader_fqn = QWEN4_FAST_LOADER_FQN
+
             update_weights_bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
             fusion_groups = (
                 DEEPSEEK_V4_FUSION_GROUPS
@@ -416,7 +483,7 @@ class ServerAdapter(BaseRollout):
                 async for params_batch in get_named_tensor_buckets(
                     weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
                 ):
-                    load_format = None
+                    load_format = fast_loader_fqn
                     if use_quantized_refit:
                         load_format = LOADER_FQN
                     resp = await _sgl_update_weights_compat(

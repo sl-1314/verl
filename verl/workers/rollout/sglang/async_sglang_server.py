@@ -338,6 +338,10 @@ class SGLangHttpServer:
 
             if LOADER_FQN not in custom_weight_loader:
                 custom_weight_loader.append(LOADER_FQN)
+        from verl.workers.rollout.sglang.utils.qwen4_fast_loader import LOADER_FQN as QWEN4_FAST_LOADER_FQN
+
+        if QWEN4_FAST_LOADER_FQN not in custom_weight_loader:
+            custom_weight_loader.append(QWEN4_FAST_LOADER_FQN)
         if attention_backend is None:
             import importlib.util
 

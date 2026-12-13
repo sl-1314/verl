@@ -560,7 +560,8 @@ class AutomodelEngine(BaseEngine):
             offload_automodel_optimizer(self.optimizer)
 
     def get_per_tensor_param(self, **kwargs):
-        load_automodel_model_to_gpu(self.module)
+        if self._is_offload_param:
+            load_automodel_model_to_gpu(self.module)
         unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
         peft_config = None
         if hasattr(unwrapped, "peft_config") and not self.model_config.lora.get("merge", False):
@@ -569,6 +570,8 @@ class AutomodelEngine(BaseEngine):
 
         params = self.module.state_dict()
         adapter = getattr(unwrapped, "state_dict_adapter", None)
+        fast_refit = os.environ.get("QWEN4_FAST_REFIT", "0") == "1"
+        infer_tp_info = kwargs.get("infer_tp_info")
 
         if adapter is not None and peft_config is None:
             fp8_native = bool(getattr(adapter, "fp8_native", False))
@@ -580,6 +583,7 @@ class AutomodelEngine(BaseEngine):
             freeze_ple = bool(getattr(self.engine_config, "freeze_ple_embeddings", True))
 
             def param_generator():
+                _ep_tp_cache: dict[int, tuple] = {}
                 try:
                     for name, param in params.items():
                         clean_name = name.replace("_checkpoint_wrapped_module.", "")
@@ -617,6 +621,178 @@ class AutomodelEngine(BaseEngine):
                             inter_dim = adapter.moe_config.moe_inter_dim
                             is_gate_up = ".gate_and_up_projs_" in clean_name
                             is_scale = clean_name.endswith("_scale_inv")
+
+                            if fast_refit and infer_tp_info is not None:
+                                cache_key = id(ep_group)
+                                if cache_key not in _ep_tp_cache:
+                                    tp_size = int(infer_tp_info["size"])
+                                    tp_rank = int(infer_tp_info["rank"])
+                                    tp_ranks = list(infer_tp_info["ranks"])
+                                    ep_ranks = torch.distributed.get_process_group_ranks(ep_group)
+                                    aligned = (
+                                        n_experts % ep_size == 0
+                                        and inter_dim % tp_size == 0
+                                        and ep_size % tp_size == 0
+                                        and set(tp_ranks).issubset(set(ep_ranks))
+                                    )
+                                    peer_tp_ranks_t = None
+                                    if aligned:
+                                        local_tp_t = torch.tensor([tp_rank], dtype=torch.int64, device=local_tensor.device)
+                                        gathered_tp = [torch.empty_like(local_tp_t) for _ in range(ep_size)]
+                                        torch.distributed.all_gather(gathered_tp, local_tp_t, group=ep_group)
+                                        peer_tp_list = [int(x.item()) for x in gathered_tp]
+                                        expected_cnt = ep_size // tp_size
+                                        counts_ok = all(peer_tp_list.count(r) == expected_cnt for r in range(tp_size))
+                                        if counts_ok:
+                                            if peer_tp_list != list(range(ep_size)):
+                                                peer_tp_ranks_t = torch.tensor(
+                                                    peer_tp_list, dtype=torch.int64, device=local_tensor.device
+                                                )
+                                        else:
+                                            aligned = False
+                                    _ep_tp_cache[cache_key] = (aligned, tp_size, tp_rank, peer_tp_ranks_t)
+
+                                aligned, tp_size, tp_rank, peer_tp_ranks_t = _ep_tp_cache[cache_key]
+                                if aligned:
+                                    n_local = experts_per_rank
+                                    shard = inter_dim // tp_size
+                                    if is_gate_up and not is_scale:
+                                        # [n_local, 2*inter, hidden] -> [tp_size, n_local, 2, shard, hidden]
+                                        hidden = local_tensor.shape[2]
+                                        sharded_u8 = (
+                                            local_tensor.view(torch.uint8)
+                                            .view(n_local, 2, tp_size, shard, hidden)
+                                            .permute(2, 0, 1, 3, 4)
+                                            .contiguous()
+                                        )
+                                        if peer_tp_ranks_t is not None:
+                                            send_u8 = torch.index_select(sharded_u8, 0, peer_tp_ranks_t).reshape(
+                                                ep_size, n_local, 2 * shard, hidden
+                                            )
+                                        else:
+                                            send_u8 = sharded_u8.reshape(ep_size, n_local, 2 * shard, hidden)
+                                        del sharded_u8
+                                        recv_buf = torch.empty(
+                                            send_u8.shape, dtype=local_tensor.dtype, device=local_tensor.device
+                                        )
+                                        torch.distributed.all_to_all_single(
+                                            recv_buf.view(torch.uint8), send_u8, group=ep_group
+                                        )
+                                        del send_u8
+                                        yield (
+                                            f"__fast_moe_preshard__:{expert_prefix}.w13_weight",
+                                            recv_buf.view(n_experts, 2 * shard, hidden),
+                                        )
+                                        continue
+                                    elif not is_gate_up and not is_scale:
+                                        # [n_local, hidden, inter] -> [tp_size, n_local, hidden, shard]
+                                        hidden = local_tensor.shape[1]
+                                        sharded_u8 = (
+                                            local_tensor.view(torch.uint8)
+                                            .view(n_local, hidden, tp_size, shard)
+                                            .permute(2, 0, 1, 3)
+                                            .contiguous()
+                                        )
+                                        if peer_tp_ranks_t is not None:
+                                            send_u8 = torch.index_select(sharded_u8, 0, peer_tp_ranks_t)
+                                        else:
+                                            send_u8 = sharded_u8
+                                        del sharded_u8
+                                        recv_buf = torch.empty(
+                                            send_u8.shape, dtype=local_tensor.dtype, device=local_tensor.device
+                                        )
+                                        torch.distributed.all_to_all_single(
+                                            recv_buf.view(torch.uint8), send_u8, group=ep_group
+                                        )
+                                        del send_u8
+                                        yield (
+                                            f"__fast_moe_preshard__:{expert_prefix}.w2_weight",
+                                            recv_buf.view(n_experts, hidden, shard),
+                                        )
+                                        continue
+                                    elif is_gate_up and is_scale:
+                                        all_s = torch.empty(
+                                            (ep_size, n_local, *local_tensor.shape[1:]),
+                                            dtype=local_tensor.dtype,
+                                            device=local_tensor.device,
+                                        )
+                                        torch.distributed.all_gather_into_tensor(
+                                            all_s, local_tensor.contiguous(), group=ep_group
+                                        )
+                                        all_s = all_s.view(n_experts, *local_tensor.shape[1:])
+                                        inter_blocks = local_tensor.shape[1] // 2
+                                        if inter_blocks >= tp_size:
+                                            s_shard = inter_blocks // tp_size
+                                            s_off = tp_rank * s_shard
+                                            g_s = all_s[:, s_off : s_off + s_shard, :]
+                                            u_s = all_s[:, inter_blocks + s_off : inter_blocks + s_off + s_shard, :]
+                                        else:
+                                            s_idx = (tp_rank * inter_blocks) // tp_size
+                                            g_s = all_s[:, s_idx : s_idx + 1, :]
+                                            u_s = all_s[:, inter_blocks + s_idx : inter_blocks + s_idx + 1, :]
+                                        out_s = torch.cat([g_s, u_s], dim=1).contiguous()
+                                        del all_s
+                                        yield f"__fast_moe_preshard__:{expert_prefix}.w13_weight_scale_inv", out_s
+                                        continue
+                                    else:
+                                        all_s = torch.empty(
+                                            (ep_size, n_local, *local_tensor.shape[1:]),
+                                            dtype=local_tensor.dtype,
+                                            device=local_tensor.device,
+                                        )
+                                        torch.distributed.all_gather_into_tensor(
+                                            all_s, local_tensor.contiguous(), group=ep_group
+                                        )
+                                        all_s = all_s.view(n_experts, *local_tensor.shape[1:])
+                                        inter_blocks = local_tensor.shape[2]
+                                        if inter_blocks >= tp_size:
+                                            s_shard = inter_blocks // tp_size
+                                            s_off = tp_rank * s_shard
+                                            out_s = all_s[:, :, s_off : s_off + s_shard].contiguous()
+                                        else:
+                                            s_idx = (tp_rank * inter_blocks) // tp_size
+                                            out_s = all_s[:, :, s_idx : s_idx + 1].contiguous()
+                                        del all_s
+                                        yield f"__fast_moe_preshard__:{expert_prefix}.w2_weight_scale_inv", out_s
+                                        continue
+
+                            if fast_refit:
+                                tp_size = int(infer_tp_info["size"]) if infer_tp_info is not None else 0
+                                tp_rank = int(infer_tp_info["rank"]) if infer_tp_info is not None else 0
+                                kind = (
+                                    ("w13_s" if is_scale else "w13_w")
+                                    if is_gate_up
+                                    else ("w2_s" if is_scale else "w2_w")
+                                )
+                                for src_ep_rank in range(ep_size):
+                                    if src_ep_rank < remainder:
+                                        n_src = experts_per_rank + 1
+                                        s_exp = src_ep_rank * n_src
+                                    else:
+                                        n_src = experts_per_rank
+                                        s_exp = (
+                                            remainder * (experts_per_rank + 1)
+                                            + (src_ep_rank - remainder) * experts_per_rank
+                                        )
+                                    if n_src == 0:
+                                        continue
+                                    buf = (
+                                        local_tensor.contiguous()
+                                        if src_ep_rank == ep_rank
+                                        else torch.empty(
+                                            (n_src, *local_tensor.shape[1:]),
+                                            dtype=local_tensor.dtype,
+                                            device=local_tensor.device,
+                                        )
+                                    )
+                                    comm_buf = buf.view(torch.uint8) if buf.dtype == torch.float8_e4m3fn else buf
+                                    torch.distributed.broadcast(comm_buf, group_src=src_ep_rank, group=ep_group)
+                                    yield (
+                                        f"__fast_moe_chunk__:{s_exp}:{s_exp + n_src}:{kind}:{tp_size}:{tp_rank}:{expert_prefix}",
+                                        buf,
+                                    )
+                                continue
+
                             hf_suffix = "weight_scale_inv" if is_scale else "weight"
                             split_dim = (inter_dim + 127) // 128 if is_scale else inter_dim
                             is_fp8_dtype = local_tensor.dtype == torch.float8_e4m3fn
