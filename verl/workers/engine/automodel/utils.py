@@ -14,6 +14,8 @@
 
 """Utility functions for the Automodel engine integration."""
 
+import os
+
 import torch
 import torch.distributed
 
@@ -320,6 +322,52 @@ def _ensure_automodel_kv_fp4_quant(model) -> None:
         _qwen4_layers._verl_kv_fp4_patched = True
 
 
+def _qwen4_to_pinned_cpu(t: torch.Tensor, key, cache: dict) -> torch.Tensor:
+    if t.device.type == "cpu":
+        return t
+    from torch.distributed.tensor import DTensor
+
+    if isinstance(t, DTensor):
+        loc = t._local_tensor
+        if loc.device.type == "cpu":
+            return t
+        if loc.numel() == 0:
+            return DTensor(loc.cpu(), t._spec, requires_grad=t.requires_grad)
+        buf = cache.get(key)
+        if buf is None or buf.shape != loc.shape or buf.dtype != loc.dtype:
+            buf = torch.empty(loc.shape, dtype=loc.dtype, pin_memory=True)
+            cache[key] = buf
+        buf.copy_(loc, non_blocking=True)
+        return DTensor(buf, t._spec, requires_grad=t.requires_grad)
+    if t.numel() == 0:
+        return t.cpu()
+    buf = cache.get(key)
+    if buf is None or buf.shape != t.shape or buf.dtype != t.dtype:
+        buf = torch.empty(t.shape, dtype=t.dtype, pin_memory=True)
+        cache[key] = buf
+    buf.copy_(t, non_blocking=True)
+    return buf
+
+
+def _qwen4_to_gpu_from_cpu(t: torch.Tensor, device) -> torch.Tensor:
+    if t.device.type != "cpu":
+        return t
+    from torch.distributed.tensor import DTensor
+
+    if isinstance(t, DTensor):
+        loc = t._local_tensor
+        if loc.device.type != "cpu":
+            return t
+        g = torch.empty(loc.shape, dtype=loc.dtype, device=device)
+        if loc.numel() > 0:
+            g.copy_(loc, non_blocking=True)
+        return DTensor(g, t._spec, requires_grad=t.requires_grad)
+    g = torch.empty(t.shape, dtype=t.dtype, device=device)
+    if t.numel() > 0:
+        g.copy_(t, non_blocking=True)
+    return g
+
+
 @torch.no_grad()
 def offload_automodel_model_to_cpu(model, empty_cache=True):
     """Offload an FSDP2-wrapped model to CPU (reshard, move to CPU, optional cache clear)."""
@@ -340,7 +388,36 @@ def offload_automodel_model_to_cpu(model, empty_cache=True):
         fsdp_param_group._training_state = TrainingState.IDLE
 
     model.reshard()
-    model.cpu()
+    if os.environ.get("QWEN4_PINNED_OFFLOAD", "0") == "1":
+        cache = getattr(model, "_qwen4_model_pin_cache", None)
+        if cache is None:
+            cache = {}
+            model._qwen4_model_pin_cache = cache
+        param_keys, grad_keys, buf_keys = {}, {}, {}
+        for mod in model.modules():
+            mid = id(mod)
+            for k, p in mod._parameters.items():
+                if p is not None:
+                    param_keys[id(p)] = (mid, k, "p")
+                    if p.grad is not None:
+                        grad_keys[id(p.grad)] = (mid, k, "g")
+            for k, b in mod._buffers.items():
+                if b is not None:
+                    buf_keys[id(b)] = (mid, k, "b")
+        fallback_idx = [0]
+
+        def _fn(t):
+            tid = id(t)
+            key = param_keys.get(tid) or grad_keys.get(tid) or buf_keys.get(tid)
+            if key is None:
+                key = ("other", fallback_idx[0])
+                fallback_idx[0] += 1
+            return _qwen4_to_pinned_cpu(t, key, cache)
+
+        model._apply(_fn)
+        get_torch_device().synchronize()
+    else:
+        model.cpu()
     if empty_cache:
         get_torch_device().empty_cache()
 
@@ -351,7 +428,11 @@ def load_automodel_model_to_gpu(model):
     device = get_device_id()
     if all(p.device.type == "cuda" for p in model.parameters()):
         return
-    model.to(device, non_blocking=True)
+    if os.environ.get("QWEN4_PINNED_OFFLOAD", "0") == "1":
+        model._apply(lambda t: _qwen4_to_gpu_from_cpu(t, device))
+        get_torch_device().synchronize()
+    else:
+        model.to(device, non_blocking=True)
 
 
 @torch.no_grad()
@@ -360,12 +441,23 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
     optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
     if not optimizer.state:
         return
+    use_pinned = os.environ.get("QWEN4_PINNED_OFFLOAD", "0") == "1"
+    cache = None
+    if use_pinned:
+        cache = getattr(optimizer, "_qwen4_optim_pin_cache", None)
+        if cache is None:
+            cache = {}
+            optimizer._qwen4_optim_pin_cache = cache
     for param_group in optimizer.param_groups:
         for param in param_group["params"]:
             state = optimizer.state[param]
+            pid = id(param)
             for key, value in state.items():
-                if isinstance(value, torch.Tensor):
-                    state[key] = value.to("cpu", non_blocking=True)
+                if isinstance(value, torch.Tensor) and value.device.type != "cpu":
+                    if use_pinned:
+                        state[key] = _qwen4_to_pinned_cpu(value, (pid, key), cache)
+                    else:
+                        state[key] = value.to("cpu", non_blocking=True)
     if empty_cache:
         get_torch_device().synchronize()
         get_torch_device().empty_cache()
@@ -379,9 +471,15 @@ def load_automodel_optimizer(optimizer, device_id):
     optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
     if not optimizer.state:
         return
+    use_pinned = os.environ.get("QWEN4_PINNED_OFFLOAD", "0") == "1"
     for param_group in optimizer.param_groups:
         for param in param_group["params"]:
             state = optimizer.state[param]
             for key, value in state.items():
-                if isinstance(value, torch.Tensor):
-                    state[key] = value.to(device_id, non_blocking=True)
+                if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                    if use_pinned:
+                        state[key] = _qwen4_to_gpu_from_cpu(value, device_id)
+                    else:
+                        state[key] = value.to(device_id, non_blocking=True)
+    if use_pinned:
+        get_torch_device().synchronize()
