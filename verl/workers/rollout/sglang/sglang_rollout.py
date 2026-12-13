@@ -441,6 +441,8 @@ class ServerAdapter(BaseRollout):
         # all_gather's across the FSDP group and skipping deadlocks the others.
         # Only HTTP dispatch is gated on self._engine.
 
+        _prof = False
+        _fast_refit = False
         peft_config, base_sync_done = kwargs.get("peft_config", None), kwargs.get("base_sync_done", False)
         if peft_config and base_sync_done:
             if self.device_mesh["infer_tp"].get_local_rank() == 0:
@@ -462,11 +464,15 @@ class ServerAdapter(BaseRollout):
                 # send http request
                 await self._engine.load_lora_adapter_from_tensor(req)
         else:
-            fast_loader_fqn = None
-            if not use_quantized_refit and os.environ.get("QWEN4_FAST_REFIT", "0") == "1":
-                from verl.workers.rollout.sglang.utils.qwen4_fast_loader import LOADER_FQN as QWEN4_FAST_LOADER_FQN
+            import time as _time
 
-                fast_loader_fqn = QWEN4_FAST_LOADER_FQN
+            _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.device_mesh["infer_tp"].get_local_rank() == 0
+            _fast_refit = not use_quantized_refit and os.environ.get("QWEN4_FAST_REFIT", "0") == "1"
+            _fast_loader_fqn = None
+            if _fast_refit:
+                from verl.workers.rollout.sglang.utils.qwen4_fast_loader import LOADER_FQN as _QWEN4_FAST_LOADER_FQN
+
+                _fast_loader_fqn = _QWEN4_FAST_LOADER_FQN
 
             update_weights_bucket_bytes = int(self.config.checkpoint_engine.update_weights_bucket_megabytes) << 20
             fusion_groups = (
@@ -474,16 +480,36 @@ class ServerAdapter(BaseRollout):
                 if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
                 else ()
             )
+            _t0 = _time.perf_counter() if _prof else 0.0
             session_leader = self._engine is not None and self._is_server_tp_leader()
             if session_leader:
                 resp = await self._engine.begin_weight_update()
                 if resp and resp.get("success") is False:
                     raise RuntimeError(f"begin_weight_update failed: {resp}")
+            _t_begin = _time.perf_counter() if _prof else 0.0
+            _t_gen_sum = 0.0
+            _t_sync_sum = 0.0
+            _n_buckets = 0
+            _n_tensors = 0
+            _n_bytes = 0
             try:
-                async for params_batch in get_named_tensor_buckets(
+                _bucket_iter = get_named_tensor_buckets(
                     weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
-                ):
-                    load_format = fast_loader_fqn
+                )
+                while True:
+                    _tb0 = _time.perf_counter() if _prof else 0.0
+                    try:
+                        params_batch = await _bucket_iter.__anext__()
+                    except StopAsyncIteration:
+                        break
+                    _tb1 = _time.perf_counter() if _prof else 0.0
+                    if _prof:
+                        _t_gen_sum += _tb1 - _tb0
+                        _n_buckets += 1
+                        _n_tensors += len(params_batch)
+                        _n_bytes += sum(t.numel() * t.element_size() for _, t in params_batch)
+
+                    load_format = _fast_loader_fqn
                     if use_quantized_refit:
                         load_format = LOADER_FQN
                     resp = await _sgl_update_weights_compat(
@@ -493,6 +519,8 @@ class ServerAdapter(BaseRollout):
                         device_mesh=self.device_mesh,
                         load_format=load_format,
                     )
+                    if _prof:
+                        _t_sync_sum += _time.perf_counter() - _tb1
                     if resp and resp.get("success") is False:
                         raise RuntimeError(f"update_weights_from_tensor failed: {resp}")
                 if use_quantized_refit:
@@ -506,15 +534,26 @@ class ServerAdapter(BaseRollout):
                     if resp and resp.get("success") is False:
                         raise RuntimeError(f"finalize update_weights_from_tensor failed: {resp}")
             finally:
+                _t_end0 = _time.perf_counter() if _prof else 0.0
                 if session_leader:
                     end_resp = await self._engine.end_weight_update()
                     if end_resp and end_resp.get("success") is False:
                         raise RuntimeError(f"end_weight_update failed: {end_resp}")
+                _t_end1 = _time.perf_counter() if _prof else 0.0
 
+        _t_fl0 = _time.perf_counter() if _prof else 0.0
         if self._engine is not None and self._is_server_tp_leader():
             await self._engine.flush_cache()
             if global_steps is not None:
                 await self.server_actor.set_global_steps.remote(global_steps)
+        if _prof:
+            _t_fl1 = _time.perf_counter()
+            print(
+                f"[QWEN4_PROFILE_SYNC] fast={int(_fast_refit)} buckets={_n_buckets} tensors={_n_tensors} "
+                f"mb={_n_bytes / (1024 ** 2):.1f} | begin={_t_begin - _t0:.3f}s bucket_gen={_t_gen_sum:.3f}s "
+                f"sgl_ipc={_t_sync_sum:.3f}s end={_t_end1 - _t_end0:.3f}s flush={_t_fl1 - _t_fl0:.3f}s",
+                flush=True,
+            )
 
     async def _update_weights_delta(self, flushes, global_steps: int = None) -> None:
         """Apply the delta engine's sparse flushes in place.

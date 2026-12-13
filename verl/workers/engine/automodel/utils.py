@@ -441,6 +441,11 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
     optimizer.__dict__.pop("_nemo_fused_adam_plans", None)
     if not optimizer.state:
         return
+    import time as _time
+    _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and (
+        not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+    )
+    _t0 = _time.perf_counter() if _prof else 0.0
     use_pinned = os.environ.get("QWEN4_PINNED_OFFLOAD", "0") == "1"
     cache = None
     if use_pinned:
@@ -458,11 +463,21 @@ def offload_automodel_optimizer(optimizer, empty_cache=True):
                         state[key] = _qwen4_to_pinned_cpu(value, (pid, key), cache)
                     else:
                         state[key] = value.to("cpu", non_blocking=True)
+    _t1 = _time.perf_counter() if _prof else 0.0
     if empty_cache:
         get_torch_device().synchronize()
+        _t2 = _time.perf_counter() if _prof else 0.0
         get_torch_device().empty_cache()
+        _t3 = _time.perf_counter() if _prof else 0.0
     else:
         get_torch_device().synchronize()
+        _t2 = _t3 = _time.perf_counter() if _prof else 0.0
+    if _prof:
+        print(
+            f"[QWEN4_PROFILE_OPTIM_OFFLOAD] pinned={int(use_pinned)} entries={len(cache) if cache else 0} | "
+            f"loop={_t1 - _t0:.3f}s sync={_t2 - _t1:.3f}s empty={_t3 - _t2:.3f}s",
+            flush=True,
+        )
 
 
 @torch.no_grad()

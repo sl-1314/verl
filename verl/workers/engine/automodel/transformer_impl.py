@@ -23,6 +23,7 @@ import inspect
 import logging
 import math
 import os
+import time as _time
 import re
 import shutil
 from contextlib import nullcontext
@@ -307,6 +308,10 @@ class AutomodelEngine(BaseEngine):
             and tu.get_non_tensor_data(data=data, key="enable_routing_replay", default=False)
         )
         num_micro_batches = len(micro_batches)
+        _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.rank == 0 and not forward_only
+        _t_fb0 = _time.perf_counter() if _prof else 0.0
+        _t_fwd_sum = 0.0
+        _t_bwd_sum = 0.0
         for i, micro_batch in enumerate(micro_batches):
             # Signal final backward for MoE
             if not forward_only and i == num_micro_batches - 1:
@@ -314,11 +319,17 @@ class AutomodelEngine(BaseEngine):
 
             with ctx:
                 try:
+                    _tf0 = _time.perf_counter() if _prof else 0.0
                     loss, meta_info = self.forward_step(
                         micro_batch, loss_function=loss_function, forward_only=forward_only
                     )
+                    _tf1 = _time.perf_counter() if _prof else 0.0
                     if not forward_only:
                         loss.backward()
+                    _tf2 = _time.perf_counter() if _prof else 0.0
+                    if _prof:
+                        _t_fwd_sum += _tf1 - _tf0
+                        _t_bwd_sum += _tf2 - _tf1
                 finally:
                     if replay_active:
                         from nemo_automodel.components.moe.router_replay import RouterReplay
@@ -326,6 +337,13 @@ class AutomodelEngine(BaseEngine):
                         RouterReplay.set_mode(None)
                         RouterReplay.clear_indices()
             output_lst.append(meta_info)
+
+        if _prof:
+            print(
+                f"[QWEN4_PROFILE_FWDBWD] micro_batches={num_micro_batches} total={_time.perf_counter() - _t_fb0:.3f}s | "
+                f"fwd={_t_fwd_sum:.3f}s bwd={_t_bwd_sum:.3f}s",
+                flush=True,
+            )
 
         return postprocess_batch_func(output_lst=output_lst, indices=indices, data=data)
 
@@ -336,6 +354,8 @@ class AutomodelEngine(BaseEngine):
         self.optimizer.zero_grad()
 
     def optimizer_step(self):
+        _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.rank == 0
+        _t0 = _time.perf_counter() if _prof else 0.0
         grad_norm = scale_grads_and_clip_grad_norm(
             max_grad_norm=self.optimizer_config.clip_grad,
             model_parts=[self.module],
@@ -349,6 +369,7 @@ class AutomodelEngine(BaseEngine):
             num_label_tokens=None,
             dp_group_size=get_dp_group_size(self.device_mesh, include_cp=True),
         )
+        _t1 = _time.perf_counter() if _prof else 0.0
 
         if isinstance(grad_norm, torch.Tensor):
             grad_norm_val = grad_norm.item()
@@ -363,6 +384,12 @@ class AutomodelEngine(BaseEngine):
             self.optimizer.step()
             if hasattr(self.module, "update_moe_gate_bias"):
                 self.module.update_moe_gate_bias()
+        if _prof:
+            _t2 = _time.perf_counter()
+            print(
+                f"[QWEN4_PROFILE_OPTIM] clip_grad={_t1 - _t0:.3f}s | optim_step_requant={_t2 - _t1:.3f}s",
+                flush=True,
+            )
 
         return grad_norm_val
 

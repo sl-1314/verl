@@ -318,12 +318,22 @@ class TrainingWorker(Worker, DistProfilerExtension):
             dataloader_kwargs=dataloader_kwargs,
         )
 
+        _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.engine.rank == 0
+        _t0 = 0.0
+        _t1 = 0.0
+        _t2 = 0.0
+        if _prof:
+            import time as _time
+            _t0 = _time.perf_counter()
+
         with (
             self.engine.train_mode(
                 disable_auto_offload=disable_auto_offload, offload_model_on_exit=offload_model_on_exit
             ),
             Timer(name="train_batch", logger=None),
         ):
+            if _prof:
+                _t1 = _time.perf_counter()
             # update
             output_lst = []
             total_num_iterations = data.shape[0] // mini_batch_size_per_gpu * epochs
@@ -378,6 +388,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 output = tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics}).cpu()
             else:
                 output = None
+            if _prof:
+                _t2 = _time.perf_counter()
+        if _prof:
+            _t3 = _time.perf_counter()
+            print(
+                f"[QWEN4_PROFILE_TRAIN] total={_t3 - _t0:.3f}s | ctx_load={_t1 - _t0:.3f}s | "
+                f"compute={_t2 - _t1:.3f}s | ctx_offload={_t3 - _t2:.3f}s | offload_model_on_exit={offload_model_on_exit}",
+                flush=True,
+            )
         return output
 
     @register(dispatch_mode=make_nd_compute_dataproto_dispatch_fn(mesh_name="train"), blocking=False)
@@ -461,15 +480,32 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # for sft training, we need to compute loss in eval
         loss_function = self.loss_fn if compute_loss else None
 
+        _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.engine.rank == 0
+        _t0 = _t1 = _t2 = 0.0
+        if _prof:
+            import time as _time
+            _t0 = _time.perf_counter()
+
         with (
             self.engine.eval_mode(
                 disable_auto_offload=disable_auto_offload, offload_model_on_exit=offload_model_on_exit
             ),
             Timer(name="eval_batch", logger=None) as timer,
         ):
+            if _prof:
+                _t1 = _time.perf_counter()
             adapter_ctx = self.engine.disable_adapter() if no_lora_adapter else nullcontext()
             with adapter_ctx:
                 output = self.engine.infer_batch(data, loss_function=loss_function)
+            if _prof:
+                _t2 = _time.perf_counter()
+        if _prof:
+            _t3 = _time.perf_counter()
+            print(
+                f"[QWEN4_PROFILE_INFER] total={_t3 - _t0:.3f}s | ctx_load={_t1 - _t0:.3f}s | "
+                f"fwd={_t2 - _t1:.3f}s | ctx_offload={_t3 - _t2:.3f}s | offload_model_on_exit={offload_model_on_exit}",
+                flush=True,
+            )
         delta_time = timer.last
 
         if self.engine.is_mp_src_rank_with_outputs():
@@ -886,8 +922,15 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                     set_expandable_segments(True)
             return metrics or {}
 
+        _prof = os.environ.get("QWEN4_PROFILE_TIMING", "0") == "1" and self.rank == 0
+        if _prof:
+            import time as _time
+            _t0 = _time.perf_counter()
+
         set_expandable_segments(False)
         get_torch_device().empty_cache()
+        if _prof:
+            _t_pre = _time.perf_counter()
         log_gpu_memory_usage("Before resume weights", logger=logger)
 
         # 1. resume rollout memory (weights were released during sleep)
@@ -901,6 +944,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             resume_weights = self.config.rollout.free_cache_engine
         if resume_weights:
             await self.rollout.resume(tags=["weights"])
+        if _prof:
+            _t_res_w = _time.perf_counter()
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         infer_tp_info = None
@@ -938,6 +983,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         await self.rollout.update_weights(
             per_tensor_param, peft_config=peft_config, base_sync_done=True, global_steps=global_steps
         )
+        if _prof:
+            _t_uw = _time.perf_counter()
 
         log_gpu_memory_usage("After update_weights", logger=logger)
 
@@ -946,6 +993,8 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             self.actor.engine.to("cpu", model=True, optimizer=False, grad=False)
         get_torch_device().synchronize()
         get_torch_device().empty_cache()
+        if _prof:
+            _t_off = _time.perf_counter()
         log_gpu_memory_usage("After offload model to cpu", logger=logger)
 
         # 4. resume kv_cache
@@ -955,6 +1004,14 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             # workers; local device synchronization alone cannot prevent OOM on peers.
             await asyncio.to_thread(torch.distributed.barrier)
             await self.rollout.resume(tags=["kv_cache"])
+        if _prof:
+            _t_res_kv = _time.perf_counter()
+            print(
+                f"[QWEN4_PROFILE] update_weights_total={_t_res_kv - _t0:.3f}s | "
+                f"pre_empty={_t_pre - _t0:.3f}s | resume_w={_t_res_w - _t_pre:.3f}s | sync={_t_uw - _t_res_w:.3f}s | "
+                f"offload_sync={_t_off - _t_uw:.3f}s | resume_kv={_t_res_kv - _t_off:.3f}s",
+                flush=True,
+            )
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True
