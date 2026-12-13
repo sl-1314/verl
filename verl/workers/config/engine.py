@@ -740,7 +740,7 @@ class AutomodelEngineConfig(EngineConfig):
     sequence_parallel: bool = False
     defer_fsdp_grad_sync: bool = True
     # Model settings
-    activation_checkpointing: bool = False
+    activation_checkpointing: Any = False
     enable_fp8: bool = False
     kv_fp4_quant: bool = False
     enable_compile: bool = False
