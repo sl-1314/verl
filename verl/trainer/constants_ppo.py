@@ -202,6 +202,7 @@ def get_ppo_ray_runtime_env(config=None):
         "QWEN4_FAST_REFIT",
         "QWEN4_COLOCATE_CHAIN_OFFLOAD",
         "QWEN4_PINNED_OFFLOAD",
+        "QWEN4_DISABLE_EXPANDABLE_SEGMENTS",
         *BATCH_INVARIANT_ENV,
     ):
         val = os.environ.get(key)

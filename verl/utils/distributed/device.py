@@ -140,6 +140,8 @@ def set_expandable_segments(enable: bool) -> None:
     Args:
         enable: If True, enable expandable segments. If False, disable them.
     """
+    if enable and os.environ.get("QWEN4_DISABLE_EXPANDABLE_SEGMENTS", "0") == "1":
+        return
     get_platform().set_allocator_settings(f"expandable_segments:{enable}")
 
 
