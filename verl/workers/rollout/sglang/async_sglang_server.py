@@ -480,6 +480,15 @@ class SGLangHttpServer:
 
         # mtp
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
+            model_mtp = getattr(self.model_config, "mtp", None)
+            mtp_train_enabled = bool(
+                model_mtp is not None and getattr(model_mtp, "enable", False) and getattr(model_mtp, "enable_train", False)
+            )
+            if not mtp_train_enabled and self.config.load_format == "dummy":
+                raise ValueError(
+                    "SGLang rollout-only MTP (mtp.enable=True, mtp.enable_rollout=True, model.mtp.enable_train=False) "
+                    "requires loading draft weights from the checkpoint (rollout.load_format != 'dummy')."
+                )
             args["speculative_algorithm"] = self.config.mtp.speculative_algorithm
             args["speculative_num_steps"] = self.config.mtp.speculative_num_steps
             args["speculative_eagle_topk"] = self.config.mtp.speculative_eagle_topk
