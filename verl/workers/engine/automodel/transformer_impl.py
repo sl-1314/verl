@@ -89,7 +89,7 @@ def _build_mtp_targets_and_mask(data: TensorDict, device: torch.device) -> tuple
     total_nnz = int(cu_seqlens[-1].item())
     loss_mask = data["loss_mask"]
 
-    if loss_mask.is_nested:
+    if loss_mask.is_nested and loss_mask.values().shape[0] == total_nnz:
         target_mask = loss_mask.values().to(device=device, dtype=torch.bool)
     elif "responses" in data:
         responses = data["responses"]
@@ -100,10 +100,21 @@ def _build_mtp_targets_and_mask(data: TensorDict, device: torch.device) -> tuple
             resp_lens = data["attention_mask"][:, prompts.shape[1] :].sum(dim=1)
         target_mask = torch.zeros(total_nnz, dtype=torch.bool, device=device)
         ends = cu_seqlens[1:].tolist()
-        for i, (end_i, rlen_t) in enumerate(zip(ends, resp_lens.tolist(), strict=True)):
-            rlen = int(rlen_t)
-            if rlen > 0:
-                target_mask[int(end_i) - rlen : int(end_i)] = loss_mask[i, :rlen].to(device=device, dtype=torch.bool)
+        if loss_mask.is_nested:
+            lm_offsets = loss_mask.offsets().tolist()
+            lm_vals = loss_mask.values().to(device=device, dtype=torch.bool)
+            for i, (end_i, rlen_t) in enumerate(zip(ends, resp_lens.tolist(), strict=True)):
+                rlen = int(rlen_t)
+                if rlen > 0:
+                    lm_s = int(lm_offsets[i])
+                    target_mask[int(end_i) - rlen : int(end_i)] = lm_vals[lm_s : lm_s + rlen]
+        else:
+            for i, (end_i, rlen_t) in enumerate(zip(ends, resp_lens.tolist(), strict=True)):
+                rlen = int(rlen_t)
+                if rlen > 0:
+                    target_mask[int(end_i) - rlen : int(end_i)] = loss_mask[i, :rlen].to(
+                        device=device, dtype=torch.bool
+                    )
     else:
         target_mask = torch.zeros(total_nnz, dtype=torch.bool, device=device)
         starts = cu_seqlens[:-1].tolist()
