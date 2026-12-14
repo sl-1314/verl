@@ -279,6 +279,19 @@ def build_automodel_model(
 
     kwargs["torch_dtype"] = PrecisionType.to_dtype(engine_config.model_dtype)
 
+    model_mtp = getattr(model_config, "mtp", None)
+    if (
+        model_mtp is not None
+        and getattr(model_mtp, "enable", False)
+        and getattr(model_mtp, "enable_train", False)
+        and not getattr(engine_config, "forward_only", False)
+    ):
+        if kwargs.get("force_hf", False):
+            raise NotImplementedError("AutomodelEngine MTP training is not supported with force_hf=True.")
+        kwargs["num_nextn_predict_layers"] = 1
+        kwargs["mtp_loss_scaling_factor"] = float(getattr(model_mtp, "mtp_loss_scaling_factor", 0.1))
+        kwargs["mtp_detach_encoder"] = bool(getattr(model_mtp, "detach_encoder", False))
+
     model = NeMoAutoModelForCausalLM.from_pretrained(
         pretrained_model_name_or_path=model_config.path,
         distributed_setup=distributed_setup,

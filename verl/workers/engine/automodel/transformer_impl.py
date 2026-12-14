@@ -51,6 +51,7 @@ import verl.utils.tensor.torch_functional as verl_F
 from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.distributed.determinism import enable_full_determinism
 from verl.utils.distributed.device import get_device_id, get_device_name
+from verl.utils.logger.metric import AggregationType, Metric
 from verl.utils.profiler import log_gpu_memory_usage
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.model import convert_weight_keys, extract_multi_modal_inputs
@@ -79,6 +80,52 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _build_mtp_targets_and_mask(data: TensorDict, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build packed global MTP targets (slot t -> token t+2) and boolean validity mask."""
+    input_ids_nested = data["input_ids"]
+    if not input_ids_nested.is_nested:
+        raise NotImplementedError("AutomodelEngine MTP training expects jagged nested input_ids")
+    cu_seqlens = input_ids_nested.offsets()
+    total_nnz = int(cu_seqlens[-1].item())
+    loss_mask = data["loss_mask"]
+
+    if loss_mask.is_nested:
+        target_mask = loss_mask.values().to(device=device, dtype=torch.bool)
+    elif "responses" in data:
+        responses = data["responses"]
+        if responses.is_nested:
+            resp_lens = responses.offsets().diff()
+        else:
+            prompts = data["prompts"]
+            resp_lens = data["attention_mask"][:, prompts.shape[1] :].sum(dim=1)
+        target_mask = torch.zeros(total_nnz, dtype=torch.bool, device=device)
+        ends = cu_seqlens[1:].tolist()
+        for i, (end_i, rlen_t) in enumerate(zip(ends, resp_lens.tolist(), strict=True)):
+            rlen = int(rlen_t)
+            if rlen > 0:
+                target_mask[int(end_i) - rlen : int(end_i)] = loss_mask[i, :rlen].to(device=device, dtype=torch.bool)
+    else:
+        target_mask = torch.zeros(total_nnz, dtype=torch.bool, device=device)
+        starts = cu_seqlens[:-1].tolist()
+        ends = cu_seqlens[1:].tolist()
+        for i, (start_i, end_i) in enumerate(zip(starts, ends, strict=True)):
+            slen = int(end_i) - int(start_i)
+            if slen > 0:
+                target_mask[int(start_i) : int(end_i)] = loss_mask[i, :slen].to(device=device, dtype=torch.bool)
+
+    valid_boundary = torch.ones(total_nnz, dtype=torch.bool, device=device)
+    for end_i in cu_seqlens[1:].tolist():
+        end_idx = int(end_i)
+        if end_idx >= 1:
+            valid_boundary[end_idx - 1] = False
+        if end_idx >= 2:
+            valid_boundary[end_idx - 2] = False
+
+    mtp_mask = torch.roll(target_mask, shifts=-2, dims=0) & valid_boundary
+    mtp_labels = torch.roll(input_ids_nested.values().to(device=device), shifts=-2, dims=0)
+    return mtp_labels, mtp_mask
+
+
 class AutomodelEngine(BaseEngine):
     """Engine implementation using Automodel for distributed training."""
 
@@ -98,11 +145,16 @@ class AutomodelEngine(BaseEngine):
         self.checkpoint_config = checkpoint_config
 
         model_mtp = getattr(self.model_config, "mtp", None)
-        if model_mtp is not None and getattr(model_mtp, "enable", False) and getattr(model_mtp, "enable_train", False):
-            raise NotImplementedError(
-                "AutomodelEngine does not support MTP training (model.mtp.enable_train=True); "
-                "set enable_rollout=True and enable_train=False for rollout-only speculative decoding."
-            )
+        self.enable_mtp_train: bool = bool(
+            model_mtp is not None
+            and getattr(model_mtp, "enable", False)
+            and getattr(model_mtp, "enable_train", False)
+            and not getattr(self.engine_config, "forward_only", False)
+        )
+        self.mtp_loss_scaling_factor: float = (
+            float(getattr(model_mtp, "mtp_loss_scaling_factor", 0.1)) if self.enable_mtp_train else 0.0
+        )
+        self._mtp_loss_fn = None
 
         self.mode = None
         self.rank = torch.distributed.get_rank()
@@ -161,6 +213,15 @@ class AutomodelEngine(BaseEngine):
             distributed_setup=self.distributed_setup,
         )
         unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        if self.enable_mtp_train:
+            if getattr(unwrapped, "mtp", None) is None or not hasattr(unwrapped, "lm_head"):
+                raise NotImplementedError(
+                    "model.mtp.enable_train=True requires a model with .mtp and .lm_head; "
+                    f"got {type(unwrapped).__name__}"
+                )
+            from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
+
+            self._mtp_loss_fn = ChunkedCrossEntropy(chunk_len=2048, compile=False, ignore_index=-100, reduction="sum")
         sig = inspect.signature(unwrapped.forward)
         self._forward_params = set(sig.parameters.keys())
         self._forward_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -288,6 +349,13 @@ class AutomodelEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        if self.enable_mtp_train and not forward_only:
+            _, global_mtp_mask = _build_mtp_targets_and_mask(data, get_device_id())
+            batch_mtp_num_tokens = global_mtp_mask.sum().to(device=get_device_id(), dtype=torch.int64)
+            torch.distributed.all_reduce(
+                batch_mtp_num_tokens, op=torch.distributed.ReduceOp.SUM, group=self.get_data_parallel_group()
+            )
+            tu.assign_non_tensor(data, batch_mtp_num_tokens=int(batch_mtp_num_tokens.item()))
         cp_size = self._get_cp_size()
         if cp_size > 1:
             tu.assign_non_tensor(data, sp_size=cp_size)
@@ -896,7 +964,11 @@ class AutomodelEngine(BaseEngine):
                             experts_per_rank = n_experts // ep_size
                             remainder = n_experts % ep_size
                             layer_num = re.search(r"layers\.(\d+)", clean_name).group(1)
-                            hf_prefix = getattr(adapter, "_hf_prefix", "model.")
+                            hf_prefix = (
+                                "mtp."
+                                if clean_name.startswith("mtp.")
+                                else getattr(adapter, "_hf_prefix", "model.")
+                            )
                             expert_seg = getattr(adapter, "_expert_path_segment", "ffn.experts")
                             inter_dim = adapter.moe_config.moe_inter_dim
                             is_gate_up = clean_name.endswith(".gate_and_up_projs")
@@ -1411,6 +1483,85 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
 
         return model_output
 
+    def _compute_mtp_loss_and_metric(
+        self, raw_output: Any, output_args: dict[str, Any], micro_batch: TensorDict
+    ) -> tuple[torch.Tensor | None, float | None]:
+        """Compute memory-chunked MTP CE loss and global-mean metric for one micro-batch."""
+        if not tu.get_non_tensor_data(data=micro_batch, key="use_remove_padding", default=True):
+            raise NotImplementedError("AutomodelEngine MTP training requires use_remove_padding=True")
+        mtp_per_depth_h = getattr(raw_output, "mtp_per_depth_h", None)
+        if not mtp_per_depth_h:
+            return None, None
+
+        device = mtp_per_depth_h[0].device
+        mtp_labels, mtp_mask = _build_mtp_targets_and_mask(micro_batch, device)
+        cp_context = output_args.get("cp_context", None)
+        if cp_context is not None:
+            pad_len = cp_context.global_sequence_length - mtp_labels.shape[0]
+            if pad_len > 0:
+                mtp_labels = torch.nn.functional.pad(mtp_labels, (0, pad_len), value=0)
+                mtp_mask = torch.nn.functional.pad(mtp_mask, (0, pad_len), value=False)
+            start = cp_context.local_sequence_start
+            end = cp_context.local_sequence_end
+            local_labels = mtp_labels[start:end]
+            local_mask = mtp_mask[start:end]
+        else:
+            local_labels = mtp_labels
+            local_mask = mtp_mask
+
+        mtp_h = mtp_per_depth_h[0].reshape(-1, mtp_per_depth_h[0].shape[-1])
+        if mtp_h.shape[0] != local_labels.shape[0]:
+            raise RuntimeError(
+                f"MTP hidden length ({mtp_h.shape[0]}) != local labels length ({local_labels.shape[0]})"
+            )
+
+        unwrapped = getattr(self.module, "_fsdp_wrapped_module", self.module)
+        lm_head = unwrapped.lm_head
+        dp_cp_group = (
+            self.device_mesh.get_group("dp_cp")
+            if self.device_mesh is not None and "dp_cp" in self.device_mesh.mesh_dim_names
+            else self.get_data_parallel_group()
+        )
+        lm_weight = self._mtp_loss_fn.prepare_lm_weight(
+            lm_head,
+            model_config=getattr(unwrapped, "config", None),
+            grad_reduce_group=dp_cp_group,
+        )
+        if hasattr(self.distributed_config, "mp_policy") and self.distributed_config.mp_policy.param_dtype is not None:
+            lm_weight = lm_weight.to(self.distributed_config.mp_policy.param_dtype)
+
+        active_idx = local_mask.nonzero(as_tuple=False).squeeze(-1)
+        if active_idx.numel() > 0:
+            local_mtp_loss_sum = self._mtp_loss_fn(
+                mtp_h[active_idx],
+                local_labels[active_idx],
+                lm_weight=lm_weight,
+                lm_head=lm_head if hasattr(lm_head, "project") else None,
+                logits_dtype=getattr(lm_head, "logits_dtype", None),
+                grad_reduce_group=dp_cp_group,
+            )
+        else:
+            local_mtp_loss_sum = (mtp_h.sum() * 0.0 + lm_weight.sum() * 0.0).float()
+
+        batch_mtp_num_tokens = tu.get_non_tensor_data(data=micro_batch, key="batch_mtp_num_tokens", default=0)
+        dp_cp_size = get_dp_group_size(self.device_mesh, include_cp=True)
+        dp_size = self.get_data_parallel_size()
+
+        if batch_mtp_num_tokens and batch_mtp_num_tokens > 0:
+            mtp_loss_scaled = (
+                self.mtp_loss_scaling_factor * (local_mtp_loss_sum / float(batch_mtp_num_tokens)) * dp_cp_size
+            )
+            log_loss_sum = local_mtp_loss_sum.detach().float()
+            cp_group = self._get_cp_group()
+            if cp_group is not None:
+                torch.distributed.all_reduce(log_loss_sum, op=torch.distributed.ReduceOp.SUM, group=cp_group)
+            log_val = float((log_loss_sum / float(batch_mtp_num_tokens)).item()) * dp_size
+        else:
+            mtp_loss_scaled = local_mtp_loss_sum * 0.0
+            log_val = 0.0
+
+        return mtp_loss_scaled, log_val
+
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         """Run forward pass, compute loss, and return outputs."""
         device_name = get_device_name()
@@ -1438,6 +1589,12 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 assert forward_only, "forward_only must be True when loss_function is None"
                 loss = torch.tensor(1.0, device=device_name)
                 metrics = {}
+
+            if self.enable_mtp_train and not forward_only:
+                mtp_loss, mtp_loss_val = self._compute_mtp_loss_and_metric(raw_output, output_args, micro_batch)
+                if mtp_loss is not None:
+                    loss = loss + mtp_loss
+                    metrics["actor/mtp_loss"] = Metric(value=mtp_loss_val, aggregation=AggregationType.SUM)
 
             # Detach before this lands in forward_backward_batch's output_lst; see detach_tree.
             output = {
