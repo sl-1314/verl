@@ -236,6 +236,14 @@ class AutomodelEngine(BaseEngine):
             from nemo_automodel.components.loss.chunked_ce import ChunkedCrossEntropy
 
             self._mtp_loss_fn = ChunkedCrossEntropy(chunk_len=2048, compile=False, ignore_index=-100, reduction="sum")
+        elif getattr(unwrapped, "mtp", None) is not None:
+            frozen_mtp_cnt = 0
+            for pname, p in unwrapped.mtp.named_parameters():
+                if p.requires_grad:
+                    p.requires_grad_(False)
+                    frozen_mtp_cnt += 1
+            if frozen_mtp_cnt and self.rank == 0:
+                logger.info(f"Froze {frozen_mtp_cnt} MTP parameter(s) (loaded for checkpoint preservation only).")
         sig = inspect.signature(unwrapped.forward)
         self._forward_params = set(sig.parameters.keys())
         self._forward_has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -709,6 +717,8 @@ class AutomodelEngine(BaseEngine):
                         if clean_name in frozen_names:
                             continue
                         if freeze_ple and is_engram_table_param(clean_name):
+                            continue
+                        if not self.enable_mtp_train and clean_name.startswith("mtp."):
                             continue
                         if fp8_native and clean_name.endswith((".gate_and_up_projs", ".down_projs")):
                             continue

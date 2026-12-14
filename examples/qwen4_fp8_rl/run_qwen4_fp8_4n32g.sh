@@ -93,6 +93,7 @@ SGLANG_FP8_GEMM_BACKEND="${SGLANG_FP8_GEMM_BACKEND:-deep_gemm}"
 SGLANG_MOE_BACKEND="${SGLANG_MOE_BACKEND:-triton}"
 ENABLE_MTP="${ENABLE_MTP:-false}"
 ENABLE_MTP_TRAIN="${ENABLE_MTP_TRAIN:-false}"
+LOAD_MTP="${LOAD_MTP:-false}"
 MTP_DETACH_ENCODER="${MTP_DETACH_ENCODER:-false}"
 MTP_LOSS_SCALING_FACTOR="${MTP_LOSS_SCALING_FACTOR:-0.1}"
 MTP_STEPS="${MTP_STEPS:-2}"
@@ -246,7 +247,7 @@ if [[ "${PRECISION}" == "fp8" ]]; then
   )
 fi
 
-if [[ "${ENABLE_MTP}" == "true" || "${ENABLE_MTP_TRAIN}" == "true" ]]; then
+if [[ "${ENABLE_MTP}" == "true" || "${ENABLE_MTP_TRAIN}" == "true" || "${LOAD_MTP}" == "true" ]]; then
   CMD+=(
     "actor_rollout_ref.model.mtp.enable=true"
     "actor_rollout_ref.model.mtp.enable_rollout=${ENABLE_MTP}"
