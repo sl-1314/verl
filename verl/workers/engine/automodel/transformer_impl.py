@@ -162,6 +162,9 @@ class AutomodelEngine(BaseEngine):
             and getattr(model_mtp, "enable_train", False)
             and not getattr(self.engine_config, "forward_only", False)
         )
+        self.mtp_detach_encoder: bool = (
+            bool(getattr(model_mtp, "detach_encoder", False)) if self.enable_mtp_train else False
+        )
         self.mtp_loss_scaling_factor: float = (
             float(getattr(model_mtp, "mtp_loss_scaling_factor", 0.1)) if self.enable_mtp_train else 0.0
         )
@@ -1533,13 +1536,20 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
             if self.device_mesh is not None and "dp_cp" in self.device_mesh.mesh_dim_names
             else self.get_data_parallel_group()
         )
-        lm_weight = self._mtp_loss_fn.prepare_lm_weight(
-            lm_head,
-            model_config=getattr(unwrapped, "config", None),
-            grad_reduce_group=dp_cp_group,
-        )
-        if hasattr(self.distributed_config, "mp_policy") and self.distributed_config.mp_policy.param_dtype is not None:
-            lm_weight = lm_weight.to(self.distributed_config.mp_policy.param_dtype)
+        lm_ctx = torch.no_grad() if self.mtp_detach_encoder else nullcontext()
+        with lm_ctx:
+            lm_weight = self._mtp_loss_fn.prepare_lm_weight(
+                lm_head,
+                model_config=getattr(unwrapped, "config", None),
+                grad_reduce_group=dp_cp_group,
+            )
+            if (
+                hasattr(self.distributed_config, "mp_policy")
+                and self.distributed_config.mp_policy.param_dtype is not None
+            ):
+                lm_weight = lm_weight.to(self.distributed_config.mp_policy.param_dtype)
+        if self.mtp_detach_encoder:
+            lm_weight = lm_weight.detach()
 
         active_idx = local_mask.nonzero(as_tuple=False).squeeze(-1)
         if active_idx.numel() > 0:
@@ -1552,7 +1562,8 @@ class AutomodelEngineWithLMHead(AutomodelEngine):
                 grad_reduce_group=dp_cp_group,
             )
         else:
-            local_mtp_loss_sum = (mtp_h.sum() * 0.0 + lm_weight.sum() * 0.0).float()
+            lm_dummy = lm_weight.sum() * 0.0 if lm_weight.requires_grad else 0.0
+            local_mtp_loss_sum = (mtp_h.sum() * 0.0 + lm_dummy).float()
 
         batch_mtp_num_tokens = tu.get_non_tensor_data(data=micro_batch, key="batch_mtp_num_tokens", default=0)
         dp_cp_size = get_dp_group_size(self.device_mesh, include_cp=True)
