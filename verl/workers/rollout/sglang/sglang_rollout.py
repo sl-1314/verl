@@ -60,6 +60,23 @@ def _strip_lora_base_layer(name: str) -> str:
     return name.replace(".base_layer.", ".") if ".base_layer." in name else name
 
 
+def _is_mtp_weight_name(name: str) -> bool:
+    """Return True if a refit weight name belongs to the MTP head (``mtp.*``)."""
+    if name.startswith("__fast_moe_preshard__:"):
+        return name.split(":", 1)[1].startswith("mtp.")
+    if name.startswith("__fast_moe_chunk__:"):
+        return name.rsplit(":", 1)[-1].startswith("mtp.")
+    return name.startswith("mtp.")
+
+
+def _iter_target_collecting_draft(weights, draft_tensors: list[tuple[str, torch.Tensor]]):
+    for name, tensor in weights:
+        if _is_mtp_weight_name(name):
+            draft_tensors.append((name, tensor.clone() if tensor._base is not None else tensor))
+            continue
+        yield name, tensor
+
+
 async def _sgl_update_weights_compat(
     engine,
     params_batch: list[tuple[str, torch.Tensor]],
@@ -377,22 +394,27 @@ class ServerAdapter(BaseRollout):
             return self._pd_tp_local_rank == 0
         return self.device_mesh["infer_tp"].get_local_rank() == 0
 
-    def _get_weight_selector(self) -> str:
-        """Select ``target`` when rollout-only MTP keeps frozen draft weights on SGLang."""
+    def _get_mtp_sync_mode(self) -> str:
+        """Return weight-sync mode across target and draft SGLang runners."""
         mtp_cfg = getattr(self.config, "mtp", None)
         model_mtp_cfg = getattr(self.model_config, "mtp", None)
-        if (
-            mtp_cfg is not None
-            and getattr(mtp_cfg, "enable", False)
-            and getattr(mtp_cfg, "enable_rollout", False)
-            and not (
-                model_mtp_cfg is not None
-                and getattr(model_mtp_cfg, "enable", False)
-                and getattr(model_mtp_cfg, "enable_train", False)
-            )
-        ):
+        rollout_mtp = bool(mtp_cfg is not None and getattr(mtp_cfg, "enable", False) and getattr(mtp_cfg, "enable_rollout", False))
+        train_mtp = bool(
+            model_mtp_cfg is not None
+            and getattr(model_mtp_cfg, "enable", False)
+            and getattr(model_mtp_cfg, "enable_train", False)
+        )
+        if rollout_mtp and train_mtp:
+            return "split"
+        if rollout_mtp:
             return "target"
+        if train_mtp:
+            return "filter_mtp"
         return "all"
+
+    def _get_weight_selector(self) -> str:
+        """Select ``target`` when rollout-only MTP keeps frozen draft weights on SGLang."""
+        return "target" if self._get_mtp_sync_mode() == "target" else "all"
 
     async def resume(self, tags: list[str]):
         """Resume rollout weights or kv cache in GPU memory.
@@ -501,69 +523,92 @@ class ServerAdapter(BaseRollout):
                 if getattr(self.model_config.hf_config, "model_type", None) == "deepseek_v4"
                 else ()
             )
-            _weight_selector = self._get_weight_selector()
-            _t0 = _time.perf_counter() if _prof else 0.0
+            sync_mode = self._get_mtp_sync_mode()
+            draft_tensors: list[tuple[str, torch.Tensor]] = []
+            if sync_mode == "split":
+                first_selector = "target"
+                first_stream = _iter_target_collecting_draft(weights, draft_tensors)
+            elif sync_mode == "filter_mtp":
+                first_selector = "all"
+                first_stream = ((name, t) for name, t in weights if not _is_mtp_weight_name(name))
+            else:
+                first_selector = "target" if sync_mode == "target" else "all"
+                first_stream = weights
+
             session_leader = self._engine is not None and self._is_server_tp_leader()
-            if session_leader:
-                resp = await self._engine.begin_weight_update(selector=_weight_selector)
-                if resp and resp.get("success") is False:
-                    raise RuntimeError(f"begin_weight_update failed: {resp}")
-            _t_begin = _time.perf_counter() if _prof else 0.0
+            _t_begin_sum = 0.0
             _t_gen_sum = 0.0
             _t_sync_sum = 0.0
+            _t_end_sum = 0.0
             _n_buckets = 0
             _n_tensors = 0
             _n_bytes = 0
-            try:
-                _bucket_iter = get_named_tensor_buckets(
-                    weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
-                )
-                while True:
-                    _tb0 = _time.perf_counter() if _prof else 0.0
-                    try:
-                        params_batch = await _bucket_iter.__anext__()
-                    except StopAsyncIteration:
-                        break
-                    _tb1 = _time.perf_counter() if _prof else 0.0
-                    if _prof:
-                        _t_gen_sum += _tb1 - _tb0
-                        _n_buckets += 1
-                        _n_tensors += len(params_batch)
-                        _n_bytes += sum(t.numel() * t.element_size() for _, t in params_batch)
 
-                    load_format = _fast_loader_fqn
-                    if use_quantized_refit:
-                        load_format = LOADER_FQN
-                    resp = await _sgl_update_weights_compat(
-                        engine=self._engine,
-                        params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
-                        device_mesh_key="infer_tp",
-                        device_mesh=self.device_mesh,
-                        load_format=load_format,
-                        selector=_weight_selector,
-                    )
-                    if _prof:
-                        _t_sync_sum += _time.perf_counter() - _tb1
-                    if resp and resp.get("success") is False:
-                        raise RuntimeError(f"update_weights_from_tensor failed: {resp}")
-                if use_quantized_refit:
-                    resp = await _sgl_update_weights_compat(
-                        engine=self._engine,
-                        params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
-                        device_mesh_key="infer_tp",
-                        device_mesh=self.device_mesh,
-                        load_format=LOADER_FQN,
-                        selector=_weight_selector,
-                    )
-                    if resp and resp.get("success") is False:
-                        raise RuntimeError(f"finalize update_weights_from_tensor failed: {resp}")
-            finally:
-                _t_end0 = _time.perf_counter() if _prof else 0.0
+            async def _sync_one_phase(phase_weights, phase_selector: str, include_finalize: bool) -> None:
+                nonlocal _t_begin_sum, _t_gen_sum, _t_sync_sum, _t_end_sum, _n_buckets, _n_tensors, _n_bytes
+                _tb_begin0 = _time.perf_counter() if _prof else 0.0
                 if session_leader:
-                    end_resp = await self._engine.end_weight_update()
-                    if end_resp and end_resp.get("success") is False:
-                        raise RuntimeError(f"end_weight_update failed: {end_resp}")
-                _t_end1 = _time.perf_counter() if _prof else 0.0
+                    resp = await self._engine.begin_weight_update(selector=phase_selector)
+                    if resp and resp.get("success") is False:
+                        raise RuntimeError(f"begin_weight_update failed (selector={phase_selector}): {resp}")
+                if _prof:
+                    _t_begin_sum += _time.perf_counter() - _tb_begin0
+                try:
+                    _bucket_iter = get_named_tensor_buckets(
+                        phase_weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
+                    )
+                    while True:
+                        _tb0 = _time.perf_counter() if _prof else 0.0
+                        try:
+                            params_batch = await _bucket_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        _tb1 = _time.perf_counter() if _prof else 0.0
+                        if _prof:
+                            _t_gen_sum += _tb1 - _tb0
+                            _n_buckets += 1
+                            _n_tensors += len(params_batch)
+                            _n_bytes += sum(t.numel() * t.element_size() for _, t in params_batch)
+
+                        load_format = _fast_loader_fqn
+                        if use_quantized_refit:
+                            load_format = LOADER_FQN
+                        resp = await _sgl_update_weights_compat(
+                            engine=self._engine,
+                            params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
+                            device_mesh_key="infer_tp",
+                            device_mesh=self.device_mesh,
+                            load_format=load_format,
+                            selector=phase_selector,
+                        )
+                        if _prof:
+                            _t_sync_sum += _time.perf_counter() - _tb1
+                        if resp and resp.get("success") is False:
+                            raise RuntimeError(f"update_weights_from_tensor failed (selector={phase_selector}): {resp}")
+                    if include_finalize and use_quantized_refit:
+                        resp = await _sgl_update_weights_compat(
+                            engine=self._engine,
+                            params_batch=[(name, _to_ipc_device(t)) for name, t in finalize_tensors()],
+                            device_mesh_key="infer_tp",
+                            device_mesh=self.device_mesh,
+                            load_format=LOADER_FQN,
+                            selector=phase_selector,
+                        )
+                        if resp and resp.get("success") is False:
+                            raise RuntimeError(f"finalize update_weights_from_tensor failed: {resp}")
+                finally:
+                    _t_end0 = _time.perf_counter() if _prof else 0.0
+                    if session_leader:
+                        end_resp = await self._engine.end_weight_update()
+                        if end_resp and end_resp.get("success") is False:
+                            raise RuntimeError(f"end_weight_update failed (selector={phase_selector}): {end_resp}")
+                    if _prof:
+                        _t_end_sum += _time.perf_counter() - _t_end0
+
+            await _sync_one_phase(first_stream, first_selector, include_finalize=True)
+            if sync_mode == "split" and draft_tensors:
+                await _sync_one_phase(iter(draft_tensors), "draft", include_finalize=False)
+                draft_tensors.clear()
 
         _t_fl0 = _time.perf_counter() if _prof else 0.0
         if self._engine is not None and self._is_server_tp_leader():
@@ -574,8 +619,8 @@ class ServerAdapter(BaseRollout):
             _t_fl1 = _time.perf_counter()
             print(
                 f"[QWEN4_PROFILE_SYNC] fast={int(_fast_refit)} buckets={_n_buckets} tensors={_n_tensors} "
-                f"mb={_n_bytes / (1024 ** 2):.1f} | begin={_t_begin - _t0:.3f}s bucket_gen={_t_gen_sum:.3f}s "
-                f"sgl_ipc={_t_sync_sum:.3f}s end={_t_end1 - _t_end0:.3f}s flush={_t_fl1 - _t_fl0:.3f}s",
+                f"mb={_n_bytes / (1024 ** 2):.1f} | begin={_t_begin_sum:.3f}s bucket_gen={_t_gen_sum:.3f}s "
+                f"sgl_ipc={_t_sync_sum:.3f}s end={_t_end_sum:.3f}s flush={_t_fl1 - _t_fl0:.3f}s",
                 flush=True,
             )
 

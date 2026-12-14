@@ -72,6 +72,8 @@ def _apply_chunked_moe(
         tp_size = get_tensor_model_parallel_world_size()
         tp_rank = get_tensor_model_parallel_rank()
     prefix = prefix.replace("model.language_model.", "model.")
+    if prefix.startswith("mtp."):
+        prefix = "model." + prefix[len("mtp.") :]
 
     if kind == "w13_w":
         param = params_dict[f"{prefix}.w13_weight"]
@@ -135,6 +137,8 @@ def apply_fast_weights(model: torch.nn.Module, named_tensors: Iterable[tuple[str
         t = data_buf[start_b:end_b].view(dtype).reshape(shape)
         if name.startswith("__fast_moe_preshard__:"):
             target_key = name.split(":", 1)[1].replace("model.language_model.", "model.")
+            if target_key.startswith("mtp."):
+                target_key = "model." + target_key[len("mtp.") :]
             param = params_dict.get(target_key)
             if param is None:
                 raise KeyError(f"Fast refit target parameter {target_key!r} not found in SGLang model")
