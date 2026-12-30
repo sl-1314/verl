@@ -374,6 +374,30 @@ class HttpServerAdapter(EngineBase):
         """Close the weight-update session and finalize quantized weights."""
         return self._make_request("end_weight_update", {})
 
+    def serialize_tensors_per_rank(
+        self,
+        tensors: Any,
+        load_format: Optional[str] = None,
+    ) -> list[bytes]:
+        """Serialize one tensor payload per remote SGLang engine rank (`tp_size * pp_size`).
+
+        Matches `sglang.srt.entrypoints.engine.Engine.serialize_tensors_per_rank` without
+        requiring SGLang's in-process `RuntimeContext` (`get_parallel()`), which is not
+        published in external trainer/checkpoint workers communicating over HTTP.
+        """
+        if load_format == "flattened_bucket":
+            try:
+                from sglang.srt.utils.serialization import normalize_serialized_named_tensor_payloads
+            except ImportError:
+                return [bytes(p) if isinstance(p, (bytes, bytearray, memoryview)) else p for p in tensors]
+            return normalize_serialized_named_tensor_payloads(tensors)
+
+        from sglang.srt.utils import MultiprocessingSerializer
+
+        tp_size = max(1, int(getattr(self.server_args, "tp_size", 1) or 1))
+        pp_size = max(1, int(getattr(self.server_args, "pp_size", 1) or 1))
+        return [MultiprocessingSerializer.serialize(tensors) for _ in range(tp_size * pp_size)]
+
     def update_weights_from_tensor(self, req: UpdateWeightsFromTensorReqInput) -> dict[str, Any]:
         """Update model weights from tensor data.
 
@@ -814,7 +838,11 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         load_format = req.load_format
         flush_cache = req.flush_cache
 
-        serialized_named_tensors = [base64.b64encode(named_tensor).decode("utf-8") for named_tensor in named_tensors]
+        serialized_named_tensors = (
+            [base64.b64encode(named_tensor).decode("utf-8") for named_tensor in named_tensors]
+            if named_tensors
+            else []
+        )
         return await self._make_async_request(
             "update_weights_from_tensor",
             {
@@ -828,7 +856,11 @@ class AsyncHttpServerAdapter(HttpServerAdapter):
         import base64
 
         # Base64 like update_weights_from_tensor above: the field is List[bytes], JSON has none.
-        serialized_named_tensors = [base64.b64encode(t).decode("utf-8") for t in req.serialized_named_tensors]
+        serialized_named_tensors = (
+            [base64.b64encode(t).decode("utf-8") for t in req.serialized_named_tensors]
+            if req.serialized_named_tensors
+            else []
+        )
         return await self._make_async_request(
             "load_lora_adapter_from_tensors",
             {

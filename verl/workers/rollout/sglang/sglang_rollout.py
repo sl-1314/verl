@@ -22,9 +22,8 @@ from typing import Generator
 import ray
 import torch
 from sglang.srt.utils import MultiprocessingSerializer
-from sglang.srt.weight_sync.utils import _preprocess_tensor_for_update_weights
-from sglang.srt.weight_sync.utils import update_weights as sgl_update_weights
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
+from torch.distributed.tensor import DTensor
 
 from verl.utils.distributed.device import get_device_id
 from verl.utils.distributed.net_utils import is_valid_ipv6_address
@@ -63,6 +62,13 @@ def _to_ipc_device(tensor: torch.Tensor) -> torch.Tensor:
     """Move a CPU tensor to the device, one at a time: sglang's IPC patch indexes a reducer slot
     that only device tensors have."""
     return tensor.to(get_device_id(), non_blocking=True) if tensor.device.type == "cpu" else tensor
+
+
+def _preprocess_tensor_for_update_weights(tensor: torch.Tensor) -> torch.Tensor:
+    """Gather DTensor shards into a full tensor before IPC serialization."""
+    if isinstance(tensor, DTensor):
+        return tensor.full_tensor()
+    return tensor
 
 
 # because chatCompletion is an async method, it makes the whole ray actor be an async actor
@@ -196,6 +202,7 @@ class ServerAdapter(BaseRollout):
             f"server={host}:{server_port}, actor={actor_name}"
         )
 
+        server_tp, server_pp = self._resolve_server_parallel_size()
         self._engine = AsyncHttpServerAdapter(
             model_path=self.model_config.local_path,
             host=host,
@@ -203,8 +210,32 @@ class ServerAdapter(BaseRollout):
             admin_api_key=admin_api_key,
             launch_server=False,
             trust_remote_code=self.model_config.trust_remote_code,
+            tp_size=server_tp,
+            pp_size=server_pp,
             **timeout_kwargs,
         )
+
+    def _resolve_server_parallel_size(self) -> tuple[int, int]:
+        """Return the remote SGLang server's `(tp_size, pp_size)` for payload fan-out."""
+        engine_kwargs = getattr(self.config, "engine_kwargs", None) or {}
+        sglang_kwargs = engine_kwargs.get("sglang", {}) if hasattr(engine_kwargs, "get") else {}
+        pp_override = sglang_kwargs.get("pp_size") if hasattr(sglang_kwargs, "get") else None
+        pp_size = max(1, int(pp_override or getattr(self.config, "pipeline_model_parallel_size", 1) or 1))
+
+        if self._pd_role == "prefill":
+            tp_size = int(self.config.tensor_model_parallel_size)
+        elif self._pd_role == "decode":
+            disagg = self.config.disaggregation
+            tp_size = int(
+                disagg.decode_tensor_model_parallel_size
+                if disagg.decode_tensor_model_parallel_size is not None
+                else self.config.tensor_model_parallel_size
+            )
+        elif self.device_mesh is not None:
+            tp_size = int(self.device_mesh["infer_tp"].mesh.size()[0])
+        else:
+            tp_size = int(self.config.tensor_model_parallel_size * self.config.data_parallel_size)
+        return max(1, tp_size), pp_size
 
     def _is_server_tp_leader(self) -> bool:
         """True if this rank is TP-rank-0 of its server's group.
@@ -319,11 +350,15 @@ class ServerAdapter(BaseRollout):
                     weights, update_weights_bucket_bytes, fusion_groups=fusion_groups
                 ):
                     load_format = LOADER_FQN if use_quantized_refit else None
-                    await sgl_update_weights(
-                        engine=self._engine,
-                        params_batch=[(_strip_lora_base_layer(name), _to_ipc_device(t)) for name, t in params_batch],
-                        device_mesh_key="infer_tp",
-                        device_mesh=self.device_mesh,
+                    prepared_batch = [
+                        (
+                            _strip_lora_base_layer(name),
+                            _preprocess_tensor_for_update_weights(_to_ipc_device(t).detach()),
+                        )
+                        for name, t in params_batch
+                    ]
+                    await self._dispatch_serialized_tensor_bucket(
+                        prepared_batch,
                         load_format=load_format,
                     )
             finally:
@@ -362,49 +397,90 @@ class ServerAdapter(BaseRollout):
             await self.server_actor.set_global_steps.remote(global_steps)
         logger.info("delta apply v=%s flushes=%d (in-place via sglang loader)", global_steps, applied)
 
+    async def _dispatch_serialized_tensor_bucket(
+        self,
+        prepared_batch: list[tuple[str, torch.Tensor]],
+        *,
+        load_format: str | None = None,
+        flush_cache: bool | None = None,
+    ) -> None:
+        """Gather per-TP CUDA-IPC handles and POST one payload per SGLang engine rank (`tp_size * pp_size`).
+
+        SGLang >= 1.0.1 (`sglang#48657`) reads `get_parallel().pp_size` inside
+        `sglang.srt.weight_sync.utils.update_weights`, which requires an in-process
+        `sglang.Engine` (`RuntimeContext` namespace `'parallel'`). External HTTP clients like
+        `ServerAdapter` run in trainer/checkpoint workers without an in-process Engine, so we
+        assemble the exact same world-rank-ordered (`tp_size * pp_size`) payloads directly
+        using rollout topology. Works identically with SGLang 1.0.0 (`pp_size=1`) and >= 1.0.1.
+        """
+        import torch.distributed as dist
+        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
+        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+
+        monkey_patch_torch_reductions()
+        tp_mesh = self.device_mesh["infer_tp"]
+        infer_tp_size = tp_mesh.mesh.size()[0]
+        infer_tp_rank = tp_mesh.get_local_rank()
+        tp_group = tp_mesh.get_group()
+        tp_rank_zero = tp_mesh.mesh.tolist()[0]
+        _, pp_size = self._resolve_server_parallel_size()
+
+        named_tensors_batch = [
+            (name, [MultiprocessingSerializer.serialize(tensor) for _ in range(pp_size)])
+            for name, tensor in prepared_batch
+        ]
+
+        gathered = [None for _ in range(infer_tp_size)] if infer_tp_rank == 0 else None
+        dist.gather_object(
+            obj=named_tensors_batch,
+            object_gather_list=gathered,
+            dst=tp_rank_zero,
+            group=tp_group,
+        )
+        if infer_tp_rank != 0 or self._engine is None:
+            return
+
+        named_tensors = [
+            (
+                tensor_group[0][0],
+                LocalSerializedTensor(
+                    values=[
+                        rank_part[1][pp_rank]
+                        for pp_rank in range(pp_size)
+                        for rank_part in tensor_group
+                    ]
+                ),
+            )
+            for tensor_group in zip(*gathered, strict=True)
+        ]
+
+        req_kwargs: dict[str, object] = {
+            "serialized_named_tensors": self._engine.serialize_tensors_per_rank(named_tensors, load_format),
+            "load_format": load_format,
+        }
+        if flush_cache is not None:
+            req_kwargs["flush_cache"] = flush_cache
+        req = UpdateWeightsFromTensorReqInput(**req_kwargs)
+        await self._engine.update_weights_from_tensor(req)
+
     async def _update_weights_delta_flush(self, params_batch, flush_cache: bool) -> None:
         """Hand one sparse flush to the colocated SGLang server via same-GPU CUDA IPC.
 
         SPMD across the replica's CheckpointEngineWorkers: every rank serializes its
         local GPU copy, TP0 gathers the IPC handles and posts one
         ``update_weights_from_tensor`` with ``load_format`` pointing at the verl
-        loader. Same flow as ``sglang.srt.weight_sync.utils.update_weights``, inlined
-        so the radix cache is flushed only on the stream's last flush instead of on
-        every bucket. Checksum is re-verified inside each SGLang worker (fail loud).
+        loader, flushing the radix cache only on the stream's last flush.
+        Checksum is re-verified inside each SGLang worker (fail loud).
         """
-        import torch.distributed as dist
-        from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
-        from sglang.srt.model_executor.model_runner_components.weight_updater import LocalSerializedTensor
-        from sglang.srt.utils import MultiprocessingSerializer
-        from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+        from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN as DELTA_LOADER_FQN
 
-        from verl.workers.rollout.sglang.utils.delta_loader import LOADER_FQN
-
-        monkey_patch_torch_reductions()
-        mesh = self.device_mesh["infer_tp"]
-        tp_size = mesh.mesh.size()[0]
-        serialized = [(name, MultiprocessingSerializer.serialize(t.detach())) for name, t in params_batch]
-
-        gathered = [None for _ in range(tp_size)] if mesh.get_local_rank() == 0 else None
-        dist.gather_object(
-            obj=serialized,
-            object_gather_list=gathered,
-            dst=mesh.mesh.tolist()[0],
-            group=mesh.get_group(),
-        )
-        if mesh.get_local_rank() != 0:
-            return
-
-        named_tensors = [
-            (group[0][0], LocalSerializedTensor(values=[part[1] for part in group]))
-            for group in zip(*gathered, strict=True)
-        ]
-        req = UpdateWeightsFromTensorReqInput(
-            serialized_named_tensors=[MultiprocessingSerializer.serialize(named_tensors) for _ in range(tp_size)],
-            load_format=LOADER_FQN,
+        prepared_batch = [(name, t.detach()) for name, t in params_batch]
+        await self._dispatch_serialized_tensor_bucket(
+            prepared_batch,
+            load_format=DELTA_LOADER_FQN,
             flush_cache=flush_cache,
         )
-        await self._engine.update_weights_from_tensor(req)
 
     def wrap_lora_params(self, peft_config: dict, weights: Generator[tuple[str, torch.Tensor]]):
         # peft config
@@ -415,8 +491,13 @@ class ServerAdapter(BaseRollout):
             name: _to_ipc_device(_preprocess_tensor_for_update_weights(tensor.detach())) for name, tensor in weights
         }
 
-        # One serialized copy per TP rank, same field and shape as the weight sync above.
-        tp_size = self.device_mesh["infer_tp"].mesh.size()[0]
-        serialized_named_tensors = [MultiprocessingSerializer.serialize(processed_weights) for _ in range(tp_size)]
+        # One serialized copy per engine rank (tp_size * pp_size), matching SGLang's rank payload check.
+        if self._engine is not None:
+            serialized_named_tensors = self._engine.serialize_tensors_per_rank(processed_weights)
+        else:
+            tp_size, pp_size = self._resolve_server_parallel_size()
+            serialized_named_tensors = [
+                MultiprocessingSerializer.serialize(processed_weights) for _ in range(tp_size * pp_size)
+            ]
 
         return peft_config_json, serialized_named_tensors
